@@ -45,7 +45,7 @@ conditions. Otherwise, revert the pilot and keep Snakemake.
 `scripts/workflow/coordinator.py` is one deep module. Its interface:
 
 ```python
-def build_pipeline(kind: str, target: str) -> pipefunc.Pipeline
+def build_pipeline(kind: str, publish: bool) -> pipefunc.Pipeline
 def run_workflow(
     config_path: Path, source_root: Path, run_root: Path, launcher: StepLauncher
 ) -> Path  # returns .state/workflow.done
@@ -82,10 +82,15 @@ stage is one pipefunc node. The preprocess graph is:
 | `publish_preprocessed` | step | pointer, `receipt.json`, `.state/preprocessed_published.done` | same command as rule `publish_preprocessed` |
 | `complete_workflow` | in-process | `.state/workflow.done` | `run_support.complete_workflow` |
 
-Target `preprocess_qa` ends after `preprocess_dataset`; its terminal artifact
-is `.preprocessed.done`. Target `preprocess` ends after
-`publish_preprocessed`; its terminal artifact is `receipt.json`. This matches
-`DEFAULT_TERMINAL` in the Snakefile.
+A preprocess run has one target, `preprocess`, and one path: DVC pull at the
+start, build and QA in the middle, DVC push at the end. The boolean
+`preprocessing.publish` (default `true`, validated in `run_config`) controls
+only the final push. With `publish: false` the graph has no
+`publish_preprocessed` node and the terminal artifact is `.preprocessed.done`;
+otherwise the terminal artifact is `receipt.json`. QA always runs inside
+`preprocess_dataset`, because it reads the dataset on node-local disk before
+the copy to GPFS, and publication trusts the QA hash in `.preprocessed.done`.
+This is a cutover: the former target `preprocess_qa` is removed.
 
 Step commands are built with the existing `workflow.common.container_command`
 and `slurm_step`, with the same arguments that the Snakemake rules use. The
@@ -99,9 +104,10 @@ Before a stage runs, the coordinator checks it:
 - All outputs exist: skip the stage.
 - No output exists: run the stage.
 - Some outputs exist: fail with an error that names the present and missing
-  paths. Exception: `preprocess_dataset` always runs when its marker is
+  paths. Exception: `preprocess_dataset` runs when any of its outputs is
   missing, because `run_preprocessing` restores or replaces its own attempt
-  through `attempts.py`.
+  through `attempts.py`. This keeps the former Snakemake recovery of a deleted
+  dataset.
 - `dependencies` with existing contract files: recompute the fingerprint and
   fail if it differs. A prepared run is immutable, so a different
   fingerprint is an integrity error, not a reason to run again.
@@ -177,6 +183,45 @@ its completion receipt and cache cleanup unchanged.
 | ID | Title | Depends on |
 |---|---|---|
 | T1 | Coordinator module, stages, skip rule, launchers, unit tests | – |
-| T2 | Wire coordinator into the launcher scripts; delete preprocess from Snakemake; dependency; docs; port dry-run test | T1 |
+| T2 | Wire coordinator into the launcher scripts; delete preprocess from Snakemake; replace target `preprocess_qa` with `preprocessing.publish`; docs; port dry-run test | T1 |
 | T3 | Parity gate and stop-rule line accounting in the PR | T2 |
 | T4 | Code review against the stop rule | T3 |
+
+## Follow-ups (not in the pilot)
+
+These start only if the pilot meets the stop rule.
+
+- **F1: one node-local preprocess step.** One `srun` step runs an inner
+  pipefunc graph `dvc_pull → build_dataset → qa_dataset → publish`. Build and QA
+  are separate nodes in sequence, and publish takes the QA result as input. All
+  data stays on node-local disk until the DVC push; no copy to GPFS. Resume is
+  coarse: skip when the receipt exists, else run the whole step again.
+  `attempts.py` is no longer used for preprocess. `mn5_container_exec.sh` must
+  accept the pull and push binds in one exec.
+- **F2: synthetic build as a pipefunc map over `run_id`.** Replace the
+  hand-written pool in `data/preprocess/synthetic_runs.py` with
+  `build_run[i] → qa_run[i]` (`mapspec "run_id[i]"`, spawned
+  `ProcessPoolExecutor`, `max_workers = write_workers`) and a reduce
+  `finish_store + qa_corpus`. Per-run QA checks each run while it is in memory,
+  so the separate QA pass over the packed dataset (`np.asarray` of whole
+  variables) goes away. Evidence for the size of the gain: job 48637267 (n400,
+  32 min) spent 10.5 min in the build at about 40 of 112 busy cores and 3 min
+  in QA plus the GPFS copy; the 10 min DVC md5 of the packed file does not
+  change. Needs a parity check on the processed output, because
+  `data/preprocess` is in the core tested pipeline.
+- **F3: share real and synthetic preprocessing transforms.** Both paths already
+  share `_align`, `_prepare_dataset`, EDAR region aggregation, target
+  selection, log1p and per-100k, dtypes and the Zarr write primitives. The
+  remaining work, ranked:
+  1. Pure refactors (output must be byte-identical): delete the per-processor
+     clinical age channels that `AlignmentProcessor._compute_age_from_mask`
+     overwrites (four copies); build temporal covariates in one place
+     (`synthetic_processor.py` builds its own and changes
+     `include_lockdown_severity` in place); one date crop and one legacy
+     mobility rebuild; one write driver with `write_dataset` as the one-worker
+     case.
+  2. Decisions that change the synthetic dataset: clinical gap fill
+     (`smoothing.fill_clinical_gaps` runs only on real data) and site-level
+     wastewater fill and censor coding (real has censor 2 = no sample and LOCF
+     or Tobit-Kalman fill; synthetic has neither). Each needs an explicit
+     decision and a parity check.

@@ -1892,34 +1892,6 @@ def test_profiled_training_dag_retains_one_dvc_evidence_pack(
 
 
 @pytest.mark.integration
-def test_preprocessing_publication_launches_a_host_slurm_step(tmp_path: Path) -> None:
-    run_root = tmp_path / "run"
-    config = _workflow_mode_config("preprocess", run_root)
-    template = run_config.load_template(
-        REPO_ROOT / "workflow/config/mn5_preprocess_sirhd_v1_a97c812_reactive_n100.yaml"
-    )
-    config["workflow"].update(template["workflow"])
-    config["dvc"].update(template["dvc"])
-    for key in ["preprocessing", "resources"]:
-        config[key] = template[key]
-    config_path = run_root / "config.yaml"
-    config_path.parent.mkdir(parents=True)
-    config_path.write_text(yaml.safe_dump(config))
-    _write_source_inventory(run_root)
-    result = _run_workflow_dry_run(config_path, run_root, tmp_path / "home")
-    assert result.returncode == 0, result.stdout + result.stderr
-    publication_commands = [
-        line
-        for line in result.stdout.splitlines()
-        if "Shell command:" in line and "publish-preprocessed" in line
-    ]
-    assert len(publication_commands) == 1
-    assert publication_commands[0].startswith("Shell command: srun ")
-    assert "--cpus-per-task=64" in publication_commands[0]
-    assert "--gpus-per-task" not in publication_commands[0]
-
-
-@pytest.mark.integration
 def test_ablation_dag_uses_shared_worker_step_and_post_worker_finalizer(
     tmp_path: Path,
 ) -> None:
@@ -3079,7 +3051,7 @@ def test_container_coordinator_preserves_capacity_and_completion(
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     # Only the container runtime is executable on the host. The in-container
-    # Snakemake path deliberately does not exist in this test fixture.
+    # coordinator Python path deliberately does not exist in this test fixture.
     singularity = fake_bin / "singularity"
     singularity.write_text(
         "#!/bin/bash\nset -euo pipefail\n"
@@ -3095,7 +3067,12 @@ def test_container_coordinator_preserves_capacity_and_completion(
         "    *) break ;;\n"
         "  esac\ndone\n"
         'test "$1" = "$EXPECTED_SIF"\nshift\n'
-        'test "$1" = /usr/local/bin/snakemake\nshift\n'
+        'test "$1" = /usr/local/bin/python\nshift\n'
+        'test "$1 $2 $3" = "-m scripts.workflow.coordinator run"\nshift 3\n'
+        'test "$1 $2" = "--config $EXPECTED_RUN/config.yaml"\nshift 2\n'
+        'test "$1 $2" = "--source-root $EXPECTED_RUN/source"\nshift 2\n'
+        'test "$1 $2" = "--run-root $EXPECTED_RUN"\nshift 2\n'
+        'test "$1" = --snakefile\n'
         'printf "%s\\t%s\\t%s\\n" "$SLURM_JOB_NUM_NODES" "$SLURM_NTASKS" '
         '"$SLURM_CPUS_PER_TASK" >"$CAPTURE"\n'
         'printf "%s\\n" "$@" >"$CAPTURE.args"\n'
@@ -3108,6 +3085,7 @@ def test_container_coordinator_preserves_capacity_and_completion(
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "CAPTURE": str(capture),
         "EXPECTED_SIF": str(sif),
+        "EXPECTED_RUN": str(run_root),
         "SLURM_JOB_ID": "98765",
         "SLURM_STEP_ID": "7",
         "SLURM_NNODES": "1",

@@ -242,7 +242,13 @@ done
 
 # Keep the host shell alive so completion and cache cleanup always run.
 set +e
-singularity "${container_args[@]}" "$CONTAINER_SIF" /usr/local/bin/snakemake \
+# The coordinator runs preprocess runs itself and replaces itself with
+# Snakemake for every other workflow kind.
+singularity "${container_args[@]}" "$CONTAINER_SIF" \
+  /usr/local/bin/python -m scripts.workflow.coordinator run \
+  --config "$RUN_ROOT/config.yaml" \
+  --source-root "$RUN_ROOT/source" \
+  --run-root "$RUN_ROOT" \
   --snakefile "$RUN_ROOT/source/workflow/Snakefile" \
   --configfile "$RUN_ROOT/config.yaml" \
   --workflow-profile "$RUN_ROOT/source/workflow/profiles/mn5" \

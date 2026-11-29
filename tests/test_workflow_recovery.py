@@ -564,39 +564,6 @@ rule all:
     assert (tmp_path / "events").read_text().splitlines() == events + ["evaluation 001"]
 
 
-def test_preprocessing_dataset_is_a_required_dag_output(tmp_path):
-    rules = (REPO_ROOT / "workflow/rules/preprocessing.smk").read_text()
-    rules = rules[: rules.index("    rule publish_preprocessed:")]
-    for name in ("data.json", "dependencies.json"):
-        (tmp_path / name).write_text("{}")
-    command = "touch dataset.nc config.yaml qa.json done"
-    prelude = f"""
-from pathlib import Path
-RUN_ROOT = Path({str(tmp_path)!r})
-SOURCE_ROOT = RUN_ROOT
-WORKFLOW_KIND = "preprocess"
-DATA_MANIFEST = RUN_ROOT / "data.json"
-DEPENDENCY_CONTRACTS = {{"preprocessing": RUN_ROOT / "dependencies.json"}}
-PREPROCESSING_DATASET = RUN_ROOT / "dataset.nc"
-PREPROCESSING_EFFECTIVE_CONFIG = RUN_ROOT / "config.yaml"
-PREPROCESSING_QA = RUN_ROOT / "qa.json"
-PREPROCESSING_DONE = RUN_ROOT / "done"
-CPUS_PER_TASK = 20
-CONTAINER_CONFIG = CONTAINER_SOURCE = CONTAINER_RUN = RUN_ROOT
-SIF = DVC_REMOTE = DVC_CACHE = "unused"
-def container_command(*args, **kwargs): return {command!r}
-def slurm_step(command, *args, **kwargs): return command
-"""
-    snakefile = tmp_path / "Snakefile"
-    snakefile.write_text(prelude + rules)
-    first = _snakemake(snakefile, "preprocess_dataset")
-    assert first.returncode == 0, first.stdout + first.stderr
-    (tmp_path / "dataset.nc").unlink()
-    second = _snakemake(snakefile, "preprocess_dataset")
-    assert second.returncode == 0, second.stdout + second.stderr
-    assert (tmp_path / "dataset.nc").exists()
-
-
 def test_cache_cleanup_waits_for_scientific_readers(tmp_path):
     run, env, command = _cache_environment(tmp_path)
     started = tmp_path / "started"

@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(config["run"]["source_root"])))
 
 from scripts.workflow.run_config import (
     RESEARCH_OUTPUT_FILES,
-    preprocessing_dataset_name,
     validate_mn5_allocation,
     workflow_kind,
     workflow_target,
@@ -33,6 +32,11 @@ from workflow.common import (
 RUN_ROOT = Path(config["run"]["root"])
 SOURCE_ROOT = Path(config["run"]["source_root"])
 WORKFLOW_KIND = workflow_kind(config)
+if WORKFLOW_KIND == "preprocess":
+    raise ValueError(
+        "workflow.kind='preprocess' runs through the pipefunc coordinator "
+        "(python -m scripts.workflow.coordinator), not through Snakemake"
+    )
 WORKFLOW_TARGET = workflow_target(config)
 SIF = str(config["container"]["sif"])
 DVC_REMOTE = str(config["dvc"]["remote"])
@@ -82,7 +86,6 @@ ACTIVE_STAGES = {
     "ablation": ("data", "ablation"),
     "ablation_suite": ("data", "ablation"),
     "crossval": ("data", "crossval", "evaluation"),
-    "preprocess": ("data", "preprocessing"),
 }[WORKFLOW_KIND]
 STAGE_SOURCES = {
     stage: dependency_sources(SOURCE_ROOT, SOURCE_INVENTORY, config, stage)
@@ -250,25 +253,6 @@ elif WORKFLOW_KIND == "crossval":
     ]
     CROSSVAL_DONE = RUN_ROOT / ".state/crossval.done"
     DEFAULT_TERMINAL = CROSSVAL_MANIFEST
-elif WORKFLOW_KIND == "preprocess":
-    PREPROCESSING_DATASET_NAME = preprocessing_dataset_name(config)
-    PREPROCESSING_ROOT = RUN_ROOT / "outputs/preprocessing"
-    PREPROCESSING_EFFECTIVE_CONFIG = PREPROCESSING_ROOT / "effective_config.yaml"
-    PREPROCESSING_DATASET = (
-        PREPROCESSING_ROOT / f"{PREPROCESSING_DATASET_NAME}.zarr.zip"
-    )
-    PREPROCESSING_QA = PREPROCESSING_ROOT / "qa.json"
-    PREPROCESSING_DONE = PREPROCESSING_ROOT / ".preprocessed.done"
-    PREPROCESSING_POINTER = (
-        PREPROCESSING_ROOT / "publication" / f"{PREPROCESSING_DATASET_NAME}.zarr.zip.dvc"
-    )
-    PREPROCESSING_RECEIPT = PREPROCESSING_ROOT / "publication/receipt.json"
-    PREPROCESSING_PUBLISHED = RUN_ROOT / ".state/preprocessed_published.done"
-    DEFAULT_TERMINAL = (
-        PREPROCESSING_DONE
-        if WORKFLOW_TARGET == "preprocess_qa"
-        else PREPROCESSING_RECEIPT
-    )
 
 
 def crossval_fold_command(stage, fold):
@@ -324,5 +308,4 @@ include: "rules/training.smk"
 include: "rules/evaluation.smk"
 include: "rules/studies.smk"
 include: "rules/promotion.smk"
-include: "rules/preprocessing.smk"
 include: "rules/targets.smk"

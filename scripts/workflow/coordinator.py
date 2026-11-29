@@ -7,7 +7,6 @@ itself with Snakemake for every other kind.
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import yaml
 from pipefunc import PipeFunc, Pipeline
@@ -24,9 +23,9 @@ from scripts.workflow import run_support
 from scripts.workflow.pinned_inputs import declared_inputs
 from scripts.workflow.run_config import (
     preprocessing_dataset_name,
+    preprocessing_publish,
     validate_mn5_allocation,
     workflow_kind,
-    workflow_target,
 )
 from workflow.common import (
     CONTAINER_RUN,
@@ -39,23 +38,14 @@ from workflow.common import (
 
 Status = Literal["run", "skip"]
 
-PREPROCESS_STAGES = {
-    "preprocess": (
-        "prepare_run",
-        "dependencies",
-        "stage_data",
-        "preprocess_dataset",
-        "publish_preprocessed",
-        "complete_workflow",
-    ),
-    "preprocess_qa": (
-        "prepare_run",
-        "dependencies",
-        "stage_data",
-        "preprocess_dataset",
-        "complete_workflow",
-    ),
-}
+PREPROCESS_STAGES = (
+    "prepare_run",
+    "dependencies",
+    "stage_data",
+    "preprocess_dataset",
+    "publish_preprocessed",
+    "complete_workflow",
+)
 DEPENDENCY_STAGES = ("data", "preprocessing")
 
 
@@ -90,8 +80,9 @@ class StepStage:
     outputs: tuple[Path, ...]
     command: str
     log: Path
-    # When this marker is missing, the stage runs, also with partial outputs.
-    restart_marker: Path | None = None
+    # The step restores or replaces its own outputs from its attempt receipts,
+    # so it runs when any output is missing.
+    restores_outputs: bool = False
 
 
 Stage = InProcessStage | StepStage
@@ -146,7 +137,7 @@ def stage_status(stage: Stage) -> Status:
         return "skip"
     if not present:
         return "run"
-    if isinstance(stage, StepStage) and stage.restart_marker in missing:
+    if isinstance(stage, StepStage) and stage.restores_outputs:
         return "run"
     raise WorkflowStateError(
         f"Stage {stage.name} has partial outputs. "
@@ -190,13 +181,13 @@ def _node(name: str, previous: str | None) -> PipeFunc:
     return PipeFunc(following, output_name=name, renames={"previous": previous})
 
 
-def build_pipeline(kind: str, target: str) -> Pipeline:
+def build_pipeline(kind: str, publish: bool) -> Pipeline:
     """Return a new linear pipeline with one node per stage."""
     if kind != "preprocess":
         raise ValueError(f"The coordinator graph supports only preprocess: {kind!r}")
-    if target not in PREPROCESS_STAGES:
-        raise ValueError(f"Unknown preprocess target: {target!r}")
-    names = PREPROCESS_STAGES[target]
+    names = [
+        name for name in PREPROCESS_STAGES if publish or name != "publish_preprocessed"
+    ]
     previous = (None, *names[:-1])
     return Pipeline([_node(name, before) for name, before in zip(names, previous)])
 
@@ -264,7 +255,7 @@ def preprocess_stages(
     preprocessing_root = run_root / "outputs/preprocessing"
     done = preprocessing_root / ".preprocessed.done"
     receipt = preprocessing_root / "publication/receipt.json"
-    terminal = done if workflow_target(config) == "preprocess_qa" else receipt
+    terminal = receipt if preprocessing_publish(config) else done
 
     inventory = read_source_inventory(run_root)
     sources = {
@@ -344,7 +335,7 @@ def preprocess_stages(
                 gpu=False,
             ),
             logs / "preprocess_dataset.log",
-            restart_marker=done,
+            restores_outputs=True,
         ),
         StepStage(
             "publish_preprocessed",
@@ -380,7 +371,7 @@ def preprocess_stages(
 
 def _pipeline_for(config_path: Path) -> Pipeline:
     config = run_support.load_yaml(config_path)
-    return build_pipeline(workflow_kind(config), workflow_target(config))
+    return build_pipeline(workflow_kind(config), preprocessing_publish(config))
 
 
 def run_workflow(
@@ -412,14 +403,9 @@ def plan_workflow(
     return [planned_step(stage, stage_status(stage)) for stage in ordered]
 
 
-def snakemake_binary() -> str:
-    local = Path(sys.executable).parent / "snakemake"
-    if local.is_file():
-        return str(local)
-    found = shutil.which("snakemake")
-    if found is None:
-        raise FileNotFoundError("Snakemake is not next to Python or on PATH")
-    return found
+def snakemake_binary(config: dict[str, Any]) -> str:
+    """Return the Snakemake executable pinned in the rendered run config."""
+    return str(config["workflow"]["snakemake_bin"])
 
 
 SNAKEMAKE_FLAGS = {"run": [], "dry-run": ["--dry-run"], "unlock": ["--unlock"]}
@@ -452,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(coordinator_args)
     config = yaml.safe_load(args.config.read_text())
     if workflow_kind(config) != "preprocess":
-        binary = snakemake_binary()
+        binary = snakemake_binary(config)
         os.execv(binary, [binary, *snakemake_args, *SNAKEMAKE_FLAGS[args.command]])
     if args.command == "unlock":
         print("Preprocess runs have no Snakemake metadata; nothing to unlock.")

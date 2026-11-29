@@ -440,8 +440,16 @@ require_published_run() {
   verify_bundle
 }
 
+# The first argument is the coordinator command: run, dry-run, or unlock.
+# The coordinator adds --dry-run or --unlock when it starts Snakemake.
 run_snakemake() {
-  container_exec "$RUN_ROOT" "$SNAKEMAKE_BIN" \
+  local command="$1"
+  shift
+  container_exec "$RUN_ROOT" "$TOOLING_PYTHON" \
+    -m scripts.workflow.coordinator "$command" \
+    --config "$RUN_ROOT/config.yaml" \
+    --source-root "$SOURCE_ROOT" \
+    --run-root "$RUN_ROOT" \
     --snakefile "$SOURCE_ROOT/workflow/Snakefile" \
     --configfile "$RUN_ROOT/config.yaml" \
     --workflow-profile "$SOURCE_ROOT/workflow/profiles/mn5" \
@@ -455,7 +463,7 @@ run_snakemake() {
 
 dry_run() {
   require_published_run
-  run_snakemake --dry-run
+  run_snakemake dry-run
 }
 
 binding_value() {
@@ -972,7 +980,7 @@ unlock_run() {
     echo "Coordinator is still active: $active" >&2
     return 1
   fi
-  run_snakemake --unlock
+  run_snakemake unlock
 }
 
 main() {

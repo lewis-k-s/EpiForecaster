@@ -18,6 +18,7 @@ from scripts.workflow.coordinator import (
 )
 from tests.test_workflow_support import (
     REPO_ROOT,
+    _run_workflow_dry_run,
     _workflow_mode_config,
     _write_source_inventory,
 )
@@ -45,15 +46,15 @@ class FakeLauncher:
             output.write_text("{}\n")
 
 
-def _preprocess_run(tmp_path: Path, target: str = "preprocess") -> Path:
+def _preprocess_run(tmp_path: Path, publish: bool = True) -> Path:
     run_root = tmp_path / "run"
     config = _workflow_mode_config("preprocess", run_root)
     template = run_config.load_template(TEMPLATE)
     config["workflow"].update(template["workflow"])
-    config["workflow"]["target"] = target
     config["dvc"].update(template["dvc"])
     for key in ["preprocessing", "resources"]:
         config[key] = template[key]
+    config["preprocessing"]["publish"] = publish
     config_path = run_root / "config.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(yaml.safe_dump(config))
@@ -82,20 +83,20 @@ def _run(config_path: Path, launcher: FakeLauncher) -> Path:
 
 
 @pytest.mark.parametrize(
-    ("target", "steps", "terminal"),
+    ("publish", "steps", "terminal"),
     [
-        ("preprocess", STEP_STAGES, "outputs/preprocessing/publication/receipt.json"),
-        ("preprocess_qa", STEP_STAGES[:2], "outputs/preprocessing/.preprocessed.done"),
+        (True, STEP_STAGES, "outputs/preprocessing/publication/receipt.json"),
+        (False, STEP_STAGES[:2], "outputs/preprocessing/.preprocessed.done"),
     ],
 )
-def test_run_orders_stages_and_completes_with_the_target_terminal(
+def test_run_orders_stages_and_completes_with_the_publish_terminal(
     tmp_path: Path,
     prepare_calls: list[Path],
-    target: str,
+    publish: bool,
     steps: list[str],
     terminal: str,
 ) -> None:
-    config_path = _preprocess_run(tmp_path, target)
+    config_path = _preprocess_run(tmp_path, publish)
     launcher = FakeLauncher()
 
     marker = _run(config_path, launcher)
@@ -109,19 +110,19 @@ def test_run_orders_stages_and_completes_with_the_target_terminal(
         )
         assert contract["stage"] == stage
     record = json.loads(marker.read_text())
-    assert record["workflow_target"] == target
+    assert record["workflow_target"] == "preprocess"
     assert record["terminal_artifact"] == str(run_root / terminal)
     expected = ["prepare_run", "dependencies", *steps, "complete_workflow"]
     order = [
         function.output_name
-        for function in build_pipeline("preprocess", target).sorted_functions
+        for function in build_pipeline("preprocess", publish).sorted_functions
     ]
     assert order == expected
 
 
 def test_build_pipeline_rejects_kinds_outside_the_pilot() -> None:
     with pytest.raises(ValueError, match="only preprocess"):
-        build_pipeline("train", "train")
+        build_pipeline("train", True)
 
 
 def test_complete_run_skips_every_stage(
@@ -161,7 +162,7 @@ def test_partial_step_outputs_fail_and_name_the_paths(
 def test_preprocessing_runs_again_when_its_marker_is_missing(
     tmp_path: Path, prepare_calls: list[Path]
 ) -> None:
-    config_path = _preprocess_run(tmp_path, "preprocess_qa")
+    config_path = _preprocess_run(tmp_path, publish=False)
     run_root = config_path.parent
     (run_root / "outputs/preprocessing").mkdir(parents=True)
     (run_root / "outputs/preprocessing/qa.json").write_text("{}\n")
@@ -170,6 +171,24 @@ def test_preprocessing_runs_again_when_its_marker_is_missing(
     _run(config_path, launcher)
 
     assert launcher.stages == ["stage_data", "preprocess_dataset"]
+
+
+def test_missing_dataset_with_its_marker_runs_the_restoring_step(
+    tmp_path: Path, prepare_calls: list[Path]
+) -> None:
+    config_path = _preprocess_run(tmp_path, publish=False)
+    run_root = config_path.parent
+    _run(config_path, FakeLauncher())
+    (run_root / ".state/workflow.done").unlink()
+    dataset = next((run_root / "outputs/preprocessing").glob("*.zarr.zip"))
+    dataset.unlink()
+    launcher = FakeLauncher()
+
+    _run(config_path, launcher)
+
+    assert launcher.stages == ["preprocess_dataset"]
+    assert dataset.is_file()
+    assert (run_root / ".state/workflow.done").is_file()
 
 
 def test_changed_dependency_fingerprint_is_an_integrity_error(
@@ -240,6 +259,7 @@ def test_plan_launches_publication_as_a_host_slurm_step(tmp_path: Path) -> None:
         "complete_workflow",
     ]
     assert {step.status for step in plan} == {"run"}
+    assert sum("publish-preprocessed" in (step.command or "") for step in plan) == 1
     publication = next(step for step in plan if step.stage == "publish_preprocessed")
     assert publication.command is not None
     assert publication.command.startswith("srun ")
@@ -263,32 +283,6 @@ def test_shell_launcher_writes_the_log_and_raises_on_failure(tmp_path: Path) -> 
     assert log.read_text() == "failed\n"
 
 
-def test_cli_replaces_itself_with_snakemake_for_other_kinds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.safe_dump({"workflow": {"kind": "train"}}))
-    calls: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(coordinator, "snakemake_binary", lambda: "/bin/snakemake")
-
-    def fake_execv(path: str, args: list[str]) -> None:
-        calls.append((path, args))
-        raise SystemExit(0)
-
-    monkeypatch.setattr(coordinator.os, "execv", fake_execv)
-    paths = ["--config", str(config_path), "--source-root", "/s", "--run-root", "/r"]
-
-    with pytest.raises(SystemExit):
-        coordinator.main(["dry-run", *paths, "--configfile", "x.yaml", "--cores", "8"])
-
-    assert calls == [
-        (
-            "/bin/snakemake",
-            ["/bin/snakemake", "--configfile", "x.yaml", "--cores", "8", "--dry-run"],
-        )
-    ]
-
-
 def test_cli_unlock_is_a_no_op_for_preprocess(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -305,3 +299,52 @@ def test_cli_unlock_is_a_no_op_for_preprocess(
     assert coordinator.main(["unlock", *paths, "--cores", "8"]) == 0
 
     assert "no Snakemake metadata" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("command", "flags"),
+    [("run", []), ("dry-run", ["--dry-run"]), ("unlock", ["--unlock"])],
+)
+def test_cli_execs_the_configured_snakemake_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, flags: list[str]
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    binary = "/opt/tooling/bin/snakemake"
+    config_path.write_text(
+        yaml.safe_dump({"workflow": {"kind": "train", "snakemake_bin": binary}})
+    )
+    calls: list[tuple[str, list[str]]] = []
+
+    def fake_execv(path: str, args: list[str]) -> None:
+        calls.append((path, args))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(coordinator.os, "execv", fake_execv)
+    paths = ["--config", str(config_path), "--source-root", "/s", "--run-root", "/r"]
+    snakemake_args = ["--snakefile", "/s/workflow/Snakefile", "--resources", "gpu=2"]
+
+    with pytest.raises(SystemExit):
+        coordinator.main([command, *paths, *snakemake_args])
+
+    assert calls == [(binary, [binary, *snakemake_args, *flags])]
+
+
+def test_publish_must_be_boolean(tmp_path: Path) -> None:
+    config = yaml.safe_load(_preprocess_run(tmp_path).read_text())
+    assert run_config.preprocessing_publish(config) is True
+    del config["preprocessing"]["publish"]
+    assert run_config.preprocessing_publish(config) is True
+    config["preprocessing"]["publish"] = "false"
+
+    with pytest.raises(ValueError, match="preprocessing.publish must be Boolean"):
+        run_config.validate_workflow_contract(config)
+
+
+@pytest.mark.integration
+def test_snakefile_rejects_preprocess_runs(tmp_path: Path) -> None:
+    config_path = _preprocess_run(tmp_path)
+
+    result = _run_workflow_dry_run(config_path, config_path.parent, tmp_path / "home")
+
+    assert result.returncode != 0
+    assert "runs through the pipefunc coordinator" in result.stdout + result.stderr

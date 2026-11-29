@@ -72,8 +72,7 @@ WORKFLOW_TARGETS = {
     "ablation": {"ablation"},
     "ablation_suite": {"ablation_suite"},
     "crossval": {"crossval"},
-    # preprocess_qa stops after dataset QA and publishes nothing.
-    "preprocess": {"preprocess", "preprocess_qa"},
+    "preprocess": {"preprocess"},
 }
 SCIENTIFIC_SOURCE_EXCLUDED_ROOTS = {
     ".agents",
@@ -242,6 +241,14 @@ def workflow_target(workflow_config: dict[str, Any]) -> str:
     return str(target)
 
 
+def preprocessing_publish(workflow_config: dict[str, Any]) -> bool:
+    """Return True when a preprocess run pushes its dataset to DVC at the end."""
+    publish = workflow_config["preprocessing"].get("publish", True)
+    if not isinstance(publish, bool):
+        raise ValueError("preprocessing.publish must be Boolean")
+    return publish
+
+
 def preprocessing_dataset_name(workflow_config: dict[str, Any]) -> str:
     """Return the safe output dataset stem for a preprocessing run."""
     if workflow_kind(workflow_config) != "preprocess":
@@ -390,6 +397,7 @@ def validate_workflow_contract(workflow_config: dict[str, Any]) -> str:
         preprocessing_dataset_name(workflow_config)
         if not isinstance(preprocessing.get("node_local_output", False), bool):
             raise ValueError("preprocessing.node_local_output must be Boolean")
+        preprocessing_publish(workflow_config)
         write_workers = preprocessing.get("write_workers", 1)
         cpus = (
             workflow_config.get("resources", {})

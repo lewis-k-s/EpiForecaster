@@ -4,12 +4,18 @@ This document defines the project-specific immutable-run contract. For MN5
 endpoint selection, dependency preparation, allocation sizing, interactive use,
 and scheduler observation, load and follow the `mn5-cluster-usage` skill.
 
-Snakemake is the production entry point for MN5 preprocessing, training,
-evaluation, cross-validation, HPO, ablation, and artifact promotion. Each
-workflow uses one ACC-node allocation; preprocessing may use one GPP node
-instead. Snakemake runs as an
-allocation-internal lightweight coordinator and launches scientific work as
+Snakemake is the production entry point for MN5 training, evaluation,
+cross-validation, HPO, ablation, and artifact promotion. Preprocessing runs
+through the pipefunc coordinator (`scripts/workflow/coordinator.py`; see
+[Preprocess runs](#preprocess-runs)). Each workflow uses one ACC-node
+allocation; preprocessing may use one GPP node instead. The coordinator runs
+inside the allocation as a lightweight process and launches scientific work as
 one or more `srun` job steps.
+
+The coordinator script starts `python -m scripts.workflow.coordinator` in the
+container. For `workflow.kind: preprocess` it runs the stages itself. For every
+other kind it replaces itself with the pinned `workflow.snakemake_bin` and
+gives it the same Snakemake arguments.
 
 The same immutable run supports two execution adapters: `run` requests a batch
 allocation, while `run-interactive` attaches to a compatible active
@@ -181,7 +187,6 @@ hpo:             initialize_study -> launch_optuna_workers -> select_best_trial
 ablation:        initialize_study -> launch_ablation_workers -> finalize_ablation
 crossval:        train_crossval_fold[fold] -> evaluate_crossval_fold[fold]
                  -> finalize_crossval
-preprocess:      stage_data -> preprocess_dataset -> publish_preprocessed
 ```
 
 Synthetic pretraining uses the same `train` entity through
@@ -189,6 +194,39 @@ Synthetic pretraining uses the same `train` entity through
 corpus, `workflow/config/mn5_synth_pretrain_reactive_n400.yaml`. Its processed
 Zarr is materialized for training, while the raw synthetic Zarr is a
 provenance-only DVC target. The raw corpus DVC pointer is the corpus identity.
+
+### Preprocess runs
+
+The pipefunc coordinator runs preprocess runs; the Snakefile rejects
+`workflow.kind: preprocess`. The only target is `preprocess`. The stages run in
+this order:
+
+```text
+prepare_run -> dependencies -> stage_data -> preprocess_dataset
+            -> publish_preprocessed -> complete_workflow
+```
+
+`preprocessing.publish` (Boolean, default `true`) controls only the DVC push.
+With `false`, the run has no `publish_preprocessed` stage, and its terminal
+artifact is `outputs/preprocessing/.preprocessed.done`. With `true`, it is
+`outputs/preprocessing/publication/receipt.json`. QA always runs in
+`preprocess_dataset`.
+
+Before a stage runs, the coordinator examines its outputs:
+
+- All outputs exist: the stage is skipped.
+- No output exists: the stage runs.
+- Some outputs exist: the run stops with an error that names the present and
+  missing paths. `preprocess_dataset` is the exception: it runs when any of its
+  outputs is missing, because it restores or replaces its own attempt under
+  `.state/attempts/preprocessing`.
+- `dependencies` with existing contracts: the coordinator calculates the
+  fingerprint again and stops if it is different.
+
+After a stage runs, all its outputs must exist. A failed stage stops the run,
+and `.state/workflow.done` is not written. `dry-run` shows each stage with
+`run` or `skip` and its step command. `unlock` does nothing for a preprocess
+run, because it has no Snakemake metadata.
 
 The a97c812 corpus uses
 `workflow/config/mn5_preprocess_sirhd_v1_a97c812_reactive_n100.yaml`. The immutable
@@ -464,8 +502,9 @@ Publication uses atomic hard links within the run filesystem, so large payloads
 do not require a second copy. Keep attempt directories for the lifetime of the
 run: they contain the training logs, dynamics, and recovery evidence. Incomplete
 training attempts restart from the configured initial state; completed folds
-are reused. Preprocessing declares `<dataset_name>.zarr.zip` as a DAG output, and
-publication depends on that file as well as its QA evidence.
+are reused. Preprocessing declares `<dataset_name>.zarr.zip` as a stage output,
+and publication runs only after the stage that writes that file and its QA
+evidence.
 
 Processed datasets are sharded Zarr v3 stores packed into one uncompressed
 ZIP64 file (`data/preprocess/zarr_layout.py`, layout `synthetic-zarr-v1`).
