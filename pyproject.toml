@@ -190,5 +190,6 @@ runtime = [
 ]
 workflow = [
     "dvc==3.67.1",
+    "pipefunc==0.93.2",
     "snakemake==9.23.1",
 ]

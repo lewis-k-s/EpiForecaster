@@ -1338,6 +1338,7 @@ runtime = [
 ]
 workflow = [
     { name = "dvc" },
+    { name = "pipefunc" },
     { name = "snakemake" },
 ]
 
@@ -1405,6 +1406,7 @@ dev = [
 runtime = [{ name = "dvc", specifier = "==3.67.1" }]
 workflow = [
     { name = "dvc", specifier = "==3.67.1" },
+    { name = "pipefunc", specifier = "==0.93.2" },
     { name = "snakemake", specifier = "==9.23.1" },
 ]
 
@@ -3345,6 +3347,20 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/a2/2f/16cabcc6426c32218ace36bf0d55955e813f2958afddbf1d391849fee9d1/pillow-12.0.0-cp314-cp314t-win32.whl", hash = "sha256:3830c769decf88f1289680a59d4f4c46c72573446352e2befec9a8512104fa52", size = 6408045, upload-time = "2025-10-15T18:23:53.177Z" },
     { url = "https://files.pythonhosted.org/packages/35/73/e29aa0c9c666cf787628d3f0dcf379f4791fba79f4936d02f8b37165bdf8/pillow-12.0.0-cp314-cp314t-win_amd64.whl", hash = "sha256:905b0365b210c73afb0ebe9101a32572152dfd1c144c7e28968a331b9217b94a", size = 7148282, upload-time = "2025-10-15T18:23:55.316Z" },
     { url = "https://files.pythonhosted.org/packages/c1/70/6b41bdcddf541b437bbb9f47f94d2db5d9ddef6c37ccab8c9107743748a4/pillow-12.0.0-cp314-cp314t-win_arm64.whl", hash = "sha256:99353a06902c2e43b43e8ff74ee65a7d90307d82370604746738a1e0661ccca7", size = 2525630, upload-time = "2025-10-15T18:23:57.149Z" },
+]
+
+[[package]]
+name = "pipefunc"
+version = "0.93.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cloudpickle" },
+    { name = "networkx" },
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/70/ea/bfd076ffdd5947c0542f093374ed6a2fc8b41b4f3bb202b47a5338c5582b/pipefunc-0.93.2.tar.gz", hash = "sha256:4dd295b8e330fc9e593d43596cb2563c13a9fde76e531f05916d3e8fe296861a", size = 478586, upload-time = "2026-09-21T19:03:52.847Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/2a/f8367f340043fe73bd18d5d0ab0b451fee7d10b98c264ccd7fa218f33778/pipefunc-0.93.2-py3-none-any.whl", hash = "sha256:783d834d585c1f29c3b8a3bc5a4214df69d142d87571b332c4f20edc466d1089", size = 242992, upload-time = "2026-09-21T19:03:51.147Z" },
 ]
 
 [[package]]
