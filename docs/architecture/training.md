@@ -91,9 +91,19 @@ its files were then removed; check out `1a4c94c` to run it again.
 | 9 | `data/epi_dataset.py`: a run graph context with one object for the 15 attributes that readers use | Worth exploring | −80 | medium |
 
 Constants with more than one source: the Gamma bounds (`configs.py` and
-`observation_heads.py`), the relevant-source sets (`configs.py` and
-`eval_loop.py`), the latent tasks, and the static adjacency sources
+`observation_heads.py`), the latent tasks, and the static adjacency sources
 (`epi_dataset.py` and `utils/training_utils.py`).
+
+Done (`refactor/target-table`): one table of target facts,
+`utils/targets.py` (`ObservationTarget`, `TARGETS`, `EVALUATION_TARGETS`).
+It defines each target once: names, reporting cadence, nowcast, anchor and
+latent sources. The collate function, `batch_targets`, the joint loss, the
+config validation, the scorer and exports, GradNorm and the log keys iterate
+over it; this removes the relevant-source sets of `configs.py` and
+`eval_loop.py`. Net production lines: −138. Golden identical. Evaluation
+outputs keep their own target order (`EVALUATION_TARGETS`). Follow-up: the
+per-target fields of `ObservationHeadConfig` and `JointLossConfig` keep
+their YAML names.
 
 ## Walk 1 notes (after the trainer split)
 
