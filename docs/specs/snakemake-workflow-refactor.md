@@ -247,3 +247,117 @@ chooses.
   render (source snapshot, git identity) is not needed for this proof,
   because render changes nothing else in these fields.
 - The loop 1 golden test passes unchanged.
+
+## Loop 3: run plan and flags in place of targets
+
+### Goal
+
+The Snakefile works out every artifact path of a run in one `if/elif` on
+`workflow.kind` (about 170 lines). `run_support.py` works out the same paths
+again in its stage bodies, and `run_config.py` holds more kind tables (active
+stages, required sections, closeout fields). The copies already drift: the
+Snakefile picks the required ablation outputs from the campaign's
+`analysis.kind`, but `run_support` picks them from `campaign_analysis_spec`.
+
+`workflow.target` makes this worse. The run path always builds `all`, and
+`mn5_workflow.sh` rejects a target on the command line, so a target is only a
+boolean choice in disguise. Of 140 templates, 3 use target `train` (train
+without evaluation), and none use `preprocess_qa` or the HPO `evaluate`
+target. Each other template repeats the default.
+
+Make one pure run plan module that turns a config and a run root into the
+paths, the active stages and the terminal artifact of the run. The Snakefile
+and `run_support` read it. Replace `workflow.target` with flags.
+
+### Grill questions and Claude's answers
+
+1. **Q: What is the interface of the run plan?**
+   A: One function, `plan_run(config, run_root) -> RunPlan`. `RunPlan` is a
+   frozen dataclass: the workflow kind, the active stages, the terminal
+   artifact, the shared run paths (manifest, markers, data manifest,
+   dependency contracts), and one nested path group per kind (training,
+   evaluation, study, ablation, cross-validation, preprocessing). A group
+   that does not apply to the kind is `None`. The function reads only the
+   config and the source files that the config names (the campaign file).
+   It does not touch the run root.
+
+2. **Q: Where does it live?**
+   A: `scripts/workflow/run_plan.py`. `run_support` runs in the container
+   and imports `scripts.workflow`; the Snakefile already imports from
+   `scripts.workflow`. A module under `workflow/` would not be on the
+   container's import path for `run_support`.
+
+3. **Q: Does `run_support` take its paths from the plan, or does the
+   Snakefile pass every path on the command line?**
+   A: From the plan. `run_support` already gets `--config` and `--run-root`,
+   which is all the plan needs. More path arguments on the command line
+   would widen every step's interface and change the golden step commands.
+
+4. **Q: Container paths and host paths differ (`/workspace/run` against the
+   GPFS run root). Does the plan know both?**
+   A: The plan is built with one run root. The Snakefile builds it with the
+   host run root, and `run_support` builds it with the run root it gets,
+   which is `/workspace/run` in the container. The relative layout is the
+   same, which is the point. The step builder keeps the host-to-container
+   mapping for command arguments.
+
+5. **Q: What replaces `workflow.target`?**
+   A: Two flags, each with a default at render:
+   - `evaluation.enabled` (default `true`): only a train run may set it to
+     `false`. Then the terminal artifact is the training evidence, as with
+     the former target `train`.
+   - `preprocessing.promote` (default `true`): `false` stops after quality
+     checks, as with the former target `preprocess_qa`. It uses the
+     glossary term "promote", not "publish".
+   The HPO `evaluate` target is removed without a flag, because no template
+   uses it.
+
+6. **Q: Is this a cutover for the templates?**
+   A: Yes. `workflow.target` is rejected. A one-time edit removes it from
+   every template and sets `evaluation.enabled: false` in the three
+   templates that used target `train`.
+
+7. **Q: What happens to `workflow_target` in the manifest, the dispatch
+   record and `workflow.done`?**
+   A: It goes away. The flags are in the rendered config, which the manifest
+   already records. The tools that read old runs
+   (`query_run_provenance.py`, `analyze_hpsearch_journal.py`) keep reading
+   the field when it is present, because old run records are immutable.
+   They do not need it for new runs.
+
+8. **Q: Are the public target rules (`targets.smk`) still needed?**
+   A: No. Delete the file. `rule all` asks for the terminal artifact of the
+   plan.
+
+9. **Q: Does the plan fix the drift in the required ablation outputs?**
+   A: It removes the second copy. The Snakefile tests `analysis.kind ==
+   "probabilistic_full_coverage"`, and `run_support` tests
+   `campaign_analysis_spec(...) is not None`. For a valid campaign the two
+   agree, because `campaign_analysis_spec` rejects any other `analysis.kind`.
+   So this is a copy, not yet a bug. The plan decides one time, with the
+   light test "the campaign declares `analysis`", and both readers use the
+   plan. The plan does not import `evaluation.ablation_probabilistic_analysis`,
+   because that module imports numpy, pandas and the data package, which the
+   Snakefile must not load at parse time. `finalize-ablation` keeps calling
+   `campaign_analysis_spec` to validate the declaration.
+
+10. **Q: Does the plan absorb the dependency-contract stage table
+    (`ACTIVE_STAGES`, the contract paths)?**
+    A: It absorbs the stage table and the contract paths. The source
+    fingerprint code stays in `workflow/common.py` for now, because
+    candidate 5 (one source contract per run) may delete it.
+
+11. **Q: How do we prove nothing changed?**
+    A: The loop 1 step golden must stay byte-identical. Only the case files
+    of the removed targets change their config: their content must not
+    change. A new unit test runs `plan_run` for one config of each kind and
+    checks the terminal artifact and the active stages. `run_support` tests
+    that use paths keep passing.
+
+### Acceptance
+
+- The Snakefile has no `if/elif` on `workflow.kind` that works out paths.
+- `run_support.py` gets every artifact path that the Snakefile also names
+  from the run plan.
+- `workflow.target` and `targets.smk` are gone; the flags work.
+- The step golden passes with the same commands.
