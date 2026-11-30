@@ -118,9 +118,6 @@ class GradNormController(nn.Module):
         active_mask = active_mask.to(device=raw.device, dtype=torch.bool)
         return self._normalize_active_weights(raw, active_mask)
 
-    def current_weights(self, active_mask: torch.Tensor | None = None) -> torch.Tensor:
-        return self.weights(active_mask)
-
     @staticmethod
     def _validate_active_losses(
         losses: torch.Tensor,

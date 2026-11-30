@@ -195,9 +195,7 @@ class EpiForecasterTrainer:
         self.latent_scale_state = fit_latent_scales(
             config.training.loss.joint.latent,
             (self.train_dataset, self.val_dataset, self.test_dataset),
-            dataset_identity=str(
-                self._original_paths.get("dataset_path", config.data.dataset_path)
-            ),
+            dataset_identity=str(self._original_paths["dataset_path"]),
         )
         train_example = (
             self.train_dataset.datasets[0]
@@ -1659,6 +1657,8 @@ class EpiForecasterTrainer:
         dropped.
         """
         for name in ("train", "val", "test"):
+            # __del__ also calls this method, on an object that __init__ may
+            # not have finished, so a loader attribute can be missing.
             loader = getattr(self, f"{name}_loader", None)
             if loader is None:
                 continue

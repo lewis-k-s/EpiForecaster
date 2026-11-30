@@ -14,13 +14,18 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from torch.utils.data import Dataset
 
 from data.latent_supervision import (
     LatentScaleState,
     fit_latent_scale_state,
     validate_complete_latent_targets,
 )
-from models.configs import EpiForecasterConfig, TrainingParams
+from models.configs import (
+    EpiForecasterConfig,
+    LatentSupervisionConfig,
+    TrainingParams,
+)
 from utils.platform import get_nvme_path, is_slurm_cluster, stage_dataset_to_nvme
 
 logger = logging.getLogger(__name__)
@@ -31,21 +36,21 @@ def stage_datasets(config: EpiForecasterConfig) -> dict[str, str | None]:
 
     The configuration's dataset paths are changed to the staged copies.
     Returns the original paths that saved configs must record, keyed by the
-    ``data`` field name; empty when nothing was staged.
+    ``data`` field name. They are returned also when nothing is staged.
     """
-    if not is_slurm_cluster():
-        return {}
-    if os.getenv("EPFORECASTER_STAGE_TO_NVME", "1") == "0":
-        logger.info("NVMe staging disabled via EPFORECASTER_STAGE_TO_NVME=0")
-        return {}
-
-    logger.info("Detected SLURM cluster - staging data to NVMe")
-    staging_root = get_nvme_path()
     data = config.data
     originals: dict[str, str | None] = {
         "dataset_path": data.dataset_path,
         "real_dataset_path": data.real_dataset_path,
     }
+    if not is_slurm_cluster():
+        return originals
+    if os.getenv("EPFORECASTER_STAGE_TO_NVME", "1") == "0":
+        logger.info("NVMe staging disabled via EPFORECASTER_STAGE_TO_NVME=0")
+        return originals
+
+    logger.info("Detected SLURM cluster - staging data to NVMe")
+    staging_root = get_nvme_path()
     main_path = Path(data.dataset_path)
     if main_path.exists():
         staged = stage_dataset_to_nvme(main_path, staging_root, enable_staging=True)
@@ -63,8 +68,8 @@ def stage_datasets(config: EpiForecasterConfig) -> dict[str, str | None]:
 
 
 def fit_latent_scales(
-    latent_config: Any,
-    splits: tuple[Any, Any, Any],
+    latent_config: LatentSupervisionConfig,
+    splits: tuple[Dataset, Dataset | None, Dataset | None],
     *,
     dataset_identity: str,
 ) -> LatentScaleState | None:
@@ -198,56 +203,54 @@ def startup_report(
     lines += [f"  Cases dim: {cases_dim}", f"  Biomarkers dim: {biomarkers_dim}"]
 
     heads = config.model.observation_heads
-    if heads:
-        lines.append("  Observation Heads:")
-        kernels = (
-            (
-                "Wastewater",
-                heads.kernel_length_ww,
-                heads.learnable_kernel_ww,
-                heads.kernel_parameterization_ww,
-                "",
-            ),
-            (
-                "Hospital",
-                heads.kernel_length_hosp,
-                heads.learnable_kernel_hosp,
-                heads.kernel_parameterization_hosp,
-                "",
-            ),
-            (
-                "Cases",
-                heads.kernel_length_cases,
-                heads.learnable_kernel_cases,
-                heads.kernel_parameterization_cases,
-                "",
-            ),
-            (
-                "Deaths",
-                heads.kernel_length_deaths,
-                heads.learnable_kernel_deaths,
-                heads.kernel_parameterization_deaths,
-                f", gamma=({heads.kernel_gamma_shape_deaths}, "
-                f"{heads.kernel_gamma_scale_deaths})",
-            ),
-        )
-        for label, length, learnable, mode, extra in kernels:
-            lines.append(
-                f"    - {f'{label}:':<11} kernel={length}, "
-                f"learnable={learnable}, mode={mode}{extra}"
-            )
+    lines.append("  Observation Heads:")
+    kernels = (
+        (
+            "Wastewater",
+            heads.kernel_length_ww,
+            heads.learnable_kernel_ww,
+            heads.kernel_parameterization_ww,
+            "",
+        ),
+        (
+            "Hospital",
+            heads.kernel_length_hosp,
+            heads.learnable_kernel_hosp,
+            heads.kernel_parameterization_hosp,
+            "",
+        ),
+        (
+            "Cases",
+            heads.kernel_length_cases,
+            heads.learnable_kernel_cases,
+            heads.kernel_parameterization_cases,
+            "",
+        ),
+        (
+            "Deaths",
+            heads.kernel_length_deaths,
+            heads.learnable_kernel_deaths,
+            heads.kernel_parameterization_deaths,
+            f", gamma=({heads.kernel_gamma_shape_deaths}, "
+            f"{heads.kernel_gamma_scale_deaths})",
+        ),
+    )
+    for label, length, learnable, mode, extra in kernels:
         lines.append(
-            f"    - Residual:   mode={heads.residual_mode}, scale={heads.residual_scale}"
+            f"    - {f'{label}:':<11} kernel={length}, "
+            f"learnable={learnable}, mode={mode}{extra}"
         )
+    lines.append(
+        f"    - Residual:   mode={heads.residual_mode}, scale={heads.residual_scale}"
+    )
 
     physics = config.model.sir_physics
-    if physics:
-        lines += [
-            "  SIR Physics:",
-            f"    - dt: {physics.dt}",
-            f"    - Mass cons: {physics.enforce_mass_conservation}",
-            f"    - Non-neg:   {physics.enforce_nonnegativity}",
-        ]
+    lines += [
+        "  SIR Physics:",
+        f"    - dt: {physics.dt}",
+        f"    - Mass cons: {physics.enforce_mass_conservation}",
+        f"    - Non-neg:   {physics.enforce_nonnegativity}",
+    ]
 
     joint = training.loss.joint
     lines += [

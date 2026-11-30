@@ -202,15 +202,20 @@ class TrainingProgress:
                 f"{saved!r} but the current run selects on {current_metric!r}"
             )
 
+    def _best_fields(self) -> dict[str, Any]:
+        return {
+            "best_val_selection_score": self.best_selection_score,
+            "best_val_selection_metric": self.best_selection_metric,
+            "best_val_joint_loss": self.best_joint_loss,
+            "best_val_series_metrics": dict(self.best_series_metrics),
+        }
+
     def checkpoint_fields(self) -> dict[str, Any]:
         return {
             # Legacy name of the best selection score.
             "best_val_loss": self.best_selection_score,
             "best_val_crps": self.best_crps,
-            "best_val_selection_score": self.best_selection_score,
-            "best_val_selection_metric": self.best_selection_metric,
-            "best_val_joint_loss": self.best_joint_loss,
-            "best_val_series_metrics": self.best_series_metrics,
+            **self._best_fields(),
             "patience_counter": self.patience_counter,
             "training_history": self.history,
         }
@@ -248,21 +253,12 @@ class TrainingProgress:
         return progress
 
     def results(self) -> dict[str, Any]:
-        return {
-            "best_val_loss": self.best_selection_score,
-            "best_val_selection_score": self.best_selection_score,
-            "best_val_selection_metric": self.best_selection_metric,
-            "best_val_joint_loss": self.best_joint_loss,
-            "best_val_series_metrics": dict(self.best_series_metrics),
-        }
+        return {"best_val_loss": self.best_selection_score, **self._best_fields()}
 
     def dynamics_summary(self) -> dict[str, Any]:
         """Terminal evidence for the training-dynamics manifest."""
         return {
             "training_history": self.history,
-            "best_val_selection_score": self.best_selection_score,
-            "best_val_selection_metric": self.best_selection_metric,
-            "best_val_joint_loss": self.best_joint_loss,
-            "best_val_series_metrics": self.best_series_metrics,
+            **self._best_fields(),
             "early_stopping_patience_counter": self.patience_counter,
         }

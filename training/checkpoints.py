@@ -39,8 +39,9 @@ class CheckpointStore:
         self.directory.mkdir(parents=True, exist_ok=True)
 
     def path(self, kind: CheckpointKind, epoch: int) -> Path:
-        name = _FILENAMES.get(kind, f"checkpoint_epoch_{epoch:04d}.pt")
-        return self.directory / name
+        if kind == "epoch":
+            return self.directory / f"checkpoint_epoch_{epoch:04d}.pt"
+        return self.directory / _FILENAMES[kind]
 
     def save(self, payload: dict[str, Any], *, kind: CheckpointKind) -> Path:
         path = self.path(kind, int(payload["epoch"]))
