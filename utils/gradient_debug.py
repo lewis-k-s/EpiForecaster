@@ -29,10 +29,10 @@ import torch
 import torch.nn as nn
 
 from utils.log_keys import (
-    OBSERVATION_HEADS,
     build_grad_snapshot_head_key,
     infer_observation_head_from_name,
 )
+from utils.targets import TARGET_NAMES
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -93,8 +93,6 @@ class GradientDebugger:
         log_dir: Directory to save diagnostic reports
         logger: Logger instance for output
     """
-
-    _OBS_HEAD_MARKERS = ("ww", "hosp", "cases", "deaths")
 
     def __init__(
         self,
@@ -355,7 +353,7 @@ class GradientDebugger:
             return {}
 
         layer_stats_by_head: dict[str, list[GradientStats]] = {
-            head: [] for head in self._OBS_HEAD_MARKERS
+            head: [] for head in TARGET_NAMES
         }
         for layer_stats in snapshot.layer_stats:
             head = self.infer_observation_head(layer_stats.name)
@@ -552,7 +550,7 @@ class GradientDebugger:
         )
         if snapshot.head_gradient_health:
             head_terms = []
-            for head in self._OBS_HEAD_MARKERS:
+            for head in TARGET_NAMES:
                 if head not in snapshot.head_gradient_health:
                     continue
                 health = snapshot.head_gradient_health[head]
@@ -691,7 +689,7 @@ def summarize_head_supervision(
 ) -> dict[str, dict[str, float | int | bool]]:
     """Summarize per-head supervision density for a snapshot batch."""
     summary: dict[str, dict[str, float | int | bool]] = {}
-    for head in OBSERVATION_HEADS:
+    for head in TARGET_NAMES:
         supervision = observation_supervision[head]
         weights = supervision["weights"]
         if weights is None:

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-OBSERVATION_HEADS: tuple[str, ...] = ("ww", "hosp", "cases", "deaths")
-JOINT_LOSS_COMPONENTS: tuple[str, ...] = (*OBSERVATION_HEADS, "sird_supervision")
+from utils.targets import TARGET_NAMES
+
+JOINT_LOSS_COMPONENTS: tuple[str, ...] = (*TARGET_NAMES, "sird_supervision")
 CORE_EVAL_METRICS: tuple[str, ...] = (
     "mae",
     "nll_hosp_log1p_per_100k",
@@ -23,6 +24,7 @@ GRAD_SNAPSHOT_HEAD_FIELDS: tuple[str, ...] = (
     "zero_when_active_rate",
     "zero_when_inactive_rate",
 )
+
 
 def build_loss_key(
     *,
@@ -78,14 +80,14 @@ def parse_grad_snapshot_head_key(key: str) -> tuple[str, str] | None:
         suffix = f"_{field}"
         if remainder.endswith(suffix):
             head = remainder.removesuffix(suffix)
-            if head in OBSERVATION_HEADS:
+            if head in TARGET_NAMES:
                 return head, field
     return None
 
 
 def infer_observation_head_from_name(name: str) -> str | None:
     """Infer the observation head alias from a parameter or metric name."""
-    for head in OBSERVATION_HEADS:
+    for head in TARGET_NAMES:
         if name.startswith(f"{head}_head.") or f".{head}_head." in name:
             return head
     return None

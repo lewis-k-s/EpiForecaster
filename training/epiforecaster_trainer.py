@@ -113,7 +113,7 @@ from utils.device import (
     setup_tensor_core_optimizations,
 )
 from utils.gradient_debug import GradientDebugger
-from utils.log_keys import OBSERVATION_HEADS, build_loss_key
+from utils.log_keys import build_loss_key
 from utils.model_diagnostics import (
     capture_model_diagnostics,
     should_capture_model_diagnostics,
@@ -129,6 +129,7 @@ from utils.train_logging import (
     build_train_step_log_data,
     build_wandb_step_payload,
 )
+from utils.targets import TARGET_NAMES
 from utils.training_utils import (
     MAX_DEVICE_CACHED_DATASETS,
     ensure_mobility_adj_dense_ready,
@@ -1011,7 +1012,7 @@ class EpiForecasterTrainer:
         metrics: dict[str, torch.Tensor | float] = {
             "pathgrad_sidecar_ran": torch.ones((), device=self.device),
         }
-        for head in OBSERVATION_HEADS:
+        for head in TARGET_NAMES:
             metrics.update(
                 compute_pathway_gradient_metrics(
                     head_name=head,
