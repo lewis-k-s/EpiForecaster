@@ -11,10 +11,8 @@ import torch
 
 from evaluation.baseline_eval import (
     _compute_metrics_from_granular_rows,
-    _compute_valid_node_mask_for_target,
     _resolve_baseline_models,
     compare_model_metrics_against_baselines,
-    run_baseline_evaluation,
     run_same_slice_baseline_evaluation,
 )
 from evaluation.baseline_models import (
@@ -597,71 +595,6 @@ def test_masked_metrics_ignore_unobserved_points():
     assert metrics.rmse == 0.0
 
 
-def test_compute_valid_node_mask_for_target_preserves_daily_behavior():
-    mask = np.ones((16, 2), dtype=np.float64)
-    target_view = SimpleNamespace(
-        spec=SimpleNamespace(target_name="cases", cadence_mode="daily"),
-        mask=mask,
-    )
-    permit_map = {
-        "input": {"cases": 0},
-        "horizon": {"cases": 0},
-    }
-    valid = _compute_valid_node_mask_for_target(
-        target_view=target_view,
-        forecast_start=8,
-        input_window_length=4,
-        horizon=4,
-        permit_map=permit_map,
-    )
-    assert valid.tolist() == [True, True]
-
-
-def test_compute_valid_node_mask_for_target_maps_weekly_permits():
-    weekly = _weekly_mask(84, 2)
-    target_view = SimpleNamespace(
-        spec=SimpleNamespace(
-            target_name="hospitalizations",
-            cadence_mode="weekly_observed_dates",
-        ),
-        mask=weekly,
-    )
-    permit_map = {
-        "input": {"hospitalizations": 21},
-        "horizon": {"hospitalizations": 21},
-    }
-    valid = _compute_valid_node_mask_for_target(
-        target_view=target_view,
-        forecast_start=56,
-        input_window_length=28,
-        horizon=28,
-        permit_map=permit_map,
-    )
-    assert valid.tolist() == [True, True]
-
-    strict_map = {
-        "input": {"hospitalizations": 0},
-        "horizon": {"hospitalizations": 0},
-    }
-    strict_weekly = weekly.copy()
-    strict_weekly[56 + 14, 1] = 0.0
-    strict_view = SimpleNamespace(
-        spec=SimpleNamespace(
-            target_name="hospitalizations",
-            cadence_mode="weekly_observed_dates",
-        ),
-        mask=strict_weekly,
-    )
-    strict_valid = _compute_valid_node_mask_for_target(
-        target_view=strict_view,
-        forecast_start=56,
-        input_window_length=28,
-        horizon=28,
-        permit_map=strict_map,
-    )
-    assert strict_valid.tolist() == [True, False]
-
-
 def test_run_same_slice_baseline_evaluation_writes_eval_aligned_artifacts(
     tmp_path: Path,
     monkeypatch,
@@ -1060,64 +993,7 @@ def test_compute_metrics_from_granular_rows_filters_non_finite_values() -> None:
     assert metrics["primary_success_rate"] == pytest.approx(1.0)
 
 
-def test_run_baseline_evaluation_delegates_to_same_slice_outputs(
-    tmp_path: Path,
-    monkeypatch,
-):
-    out_dir = tmp_path / "baseline_multi"
-    import evaluation.baseline_eval as baseline_eval
-
-    captured: dict[str, object] = {}
-
-    def _fake_run_same_slice_baseline_evaluation(**kwargs):
-        captured["kwargs"] = kwargs
-        output_dir = kwargs["output_dir"]
-        output_dir.mkdir(parents=True, exist_ok=True)
-        granular = output_dir / "baseline_granular.parquet"
-        aggregate = output_dir / "baseline_aggregate_metrics.csv"
-        usage = output_dir / "baseline_model_usage.csv"
-        failures = output_dir / "baseline_failures.csv"
-        metadata = output_dir / "baseline_metadata.json"
-        pd.DataFrame(columns=["model", "target"]).to_parquet(granular, index=False)
-        aggregate.write_text(
-            "model,target,mae_mean,rmse_mean,r2_mean\n", encoding="utf-8"
-        )
-        usage.write_text("model,selected_model,count\n", encoding="utf-8")
-        failures.write_text(
-            "model,selected_model,target,error_reason\n", encoding="utf-8"
-        )
-        metadata.write_text('{"comparison_scope":"same_eval_slice"}', encoding="utf-8")
-        return {
-            "baseline_granular": granular,
-            "baseline_aggregate_metrics": aggregate,
-            "baseline_model_usage": usage,
-            "baseline_failures": failures,
-            "baseline_metadata": metadata,
-        }
-
-    monkeypatch.setattr(
-        baseline_eval,
-        "run_same_slice_baseline_evaluation",
-        _fake_run_same_slice_baseline_evaluation,
-    )
-
-    artifacts = run_baseline_evaluation(
-        config=_DummyConfig(),
-        output_dir=out_dir,
-        models=["exp_smoothing", "sarima"],
-        split="test",
-    )
-    assert set(artifacts) == {
-        "baseline_granular",
-        "baseline_aggregate_metrics",
-        "baseline_model_usage",
-        "baseline_failures",
-        "baseline_metadata",
-    }
-    assert captured["kwargs"]["models"] == ["exp_smoothing", "sarima"]
-
-
-def test_run_baseline_evaluation_weekly_heads_use_observed_cadence(
+def test_run_same_slice_baseline_evaluation_weekly_heads_use_observed_cadence(
     tmp_path: Path,
     monkeypatch,
 ):
@@ -1154,7 +1030,7 @@ def test_run_baseline_evaluation_weekly_heads_use_observed_cadence(
     )
 
     out_dir = tmp_path / "baseline_weekly"
-    artifacts = run_baseline_evaluation(
+    artifacts = run_same_slice_baseline_evaluation(
         config=config,
         output_dir=out_dir,
         models=["sarima"],

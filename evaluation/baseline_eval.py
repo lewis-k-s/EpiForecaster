@@ -38,7 +38,6 @@ from models.configs import EpiForecasterConfig
 
 logger = logging.getLogger(__name__)
 
-_WEEKLY_CADENCE_DAYS = 7
 _BASELINE_PROGRESS_LOG_BATCH_INTERVAL = 10
 _BASELINE_PROGRESS_LOG_TIME_INTERVAL_SEC = 30.0
 
@@ -145,16 +144,6 @@ class TargetSeriesView:
     spec: BaselineTargetSpec
     values: np.ndarray
     mask: np.ndarray
-    node_to_bin: dict[int, int]
-
-
-@dataclass
-class JointObservationLossSpec:
-    obs_weight_sum: float
-    ww_min_observed: int
-    hosp_min_observed: int
-    cases_min_observed: int
-    deaths_min_observed: int
 
 
 @dataclass(frozen=True)
@@ -215,32 +204,6 @@ def _resolve_split_bounds(dataset: EpiDataset) -> tuple[int, int]:
     return int(max_lag), int(len(dataset._temporal_coords))
 
 
-def _compute_sparsity_bins(
-    *,
-    mask: np.ndarray,
-    split_start: int,
-    split_end: int,
-    target_nodes: list[int],
-) -> dict[int, int]:
-    view = mask[split_start:split_end, :]
-    total_steps = max(1, view.shape[0])
-    rows: list[dict[str, Any]] = []
-    for node in target_nodes:
-        observed = int(view[:, node].sum())
-        sparsity_pct = 100.0 * (1.0 - (observed / total_steps))
-        rows.append({"node": node, "sparsity_pct": sparsity_pct})
-    frame = pd.DataFrame(rows)
-    if frame.empty:
-        return {}
-    if frame["sparsity_pct"].nunique() <= 1:
-        return {int(node): 0 for node in frame["node"].tolist()}
-    frame["bin"] = pd.qcut(frame["sparsity_pct"], q=10, labels=False, duplicates="drop")
-    return {
-        int(row["node"]): int(row["bin"]) if pd.notna(row["bin"]) else 0
-        for row in frame.to_dict(orient="records")
-    }
-
-
 def _resolve_baseline_models(models: list[str] | None) -> list[str]:
     if not models:
         return ["sarima"]
@@ -263,79 +226,14 @@ def _resolve_baseline_models(models: list[str] | None) -> list[str]:
     return resolved
 
 
-def _prepare_target_views(
-    *,
-    dataset: EpiDataset,
-    split_start: int,
-    split_end: int,
-    target_nodes: list[int],
-    include_sparsity_bins: bool,
-) -> dict[str, TargetSeriesView]:
+def _prepare_target_views(dataset: EpiDataset) -> dict[str, TargetSeriesView]:
     out: dict[str, TargetSeriesView] = {}
     for target_name, spec in _TARGET_SPECS.items():
         values = _torch_to_numpy_2d(getattr(dataset, spec.value_attr))
         mask = _torch_to_numpy_2d(getattr(dataset, spec.mask_attr))
         mask = (mask > 0).astype(np.float64)
-        node_to_bin = (
-            _compute_sparsity_bins(
-                mask=mask,
-                split_start=split_start,
-                split_end=split_end,
-                target_nodes=target_nodes,
-            )
-            if include_sparsity_bins
-            else {}
-        )
-        out[target_name] = TargetSeriesView(
-            spec=spec,
-            values=values,
-            mask=mask,
-            node_to_bin=node_to_bin,
-        )
+        out[target_name] = TargetSeriesView(spec=spec, values=values, mask=mask)
     return out
-
-
-def _required_observed_points(
-    *,
-    window_length: int,
-    permit: int,
-    cadence_mode: str,
-) -> int:
-    dense_required = max(0, int(window_length) - int(permit))
-    if cadence_mode == "daily":
-        return dense_required
-    if cadence_mode == "weekly_observed_dates":
-        return int(np.ceil(dense_required / _WEEKLY_CADENCE_DAYS))
-    raise ValueError(f"Unsupported cadence mode: {cadence_mode}")
-
-
-def _compute_valid_node_mask_for_target(
-    *,
-    target_view: TargetSeriesView,
-    forecast_start: int,
-    input_window_length: int,
-    horizon: int,
-    permit_map: dict[str, dict[str, int]],
-) -> np.ndarray:
-    target_name = target_view.spec.target_name
-    cadence_mode = target_view.spec.cadence_mode
-    history_slice = target_view.mask[
-        forecast_start - input_window_length : forecast_start
-    ]
-    target_slice = target_view.mask[forecast_start : forecast_start + horizon]
-    history_counts = history_slice.sum(axis=0)
-    target_counts = target_slice.sum(axis=0)
-    history_threshold = _required_observed_points(
-        window_length=input_window_length,
-        permit=int(permit_map["input"][target_name]),
-        cadence_mode=cadence_mode,
-    )
-    target_threshold = _required_observed_points(
-        window_length=horizon,
-        permit=int(permit_map["horizon"][target_name]),
-        cadence_mode=cadence_mode,
-    )
-    return (history_counts >= history_threshold) & (target_counts >= target_threshold)
 
 
 def _global_median_for_target(
@@ -349,30 +247,6 @@ def _global_median_for_target(
     train_mask_view = mask[train_start:train_end]
     global_obs = train_view[train_mask_view > 0]
     return float(np.nanmedian(global_obs)) if global_obs.size > 0 else 0.0
-
-
-def _resolve_joint_observation_loss_spec(
-    *,
-    config: EpiForecasterConfig,
-    horizon: int,
-) -> JointObservationLossSpec:
-    training_cfg = getattr(config, "training", None)
-    loss_cfg = getattr(training_cfg, "loss", None)
-    criterion = get_loss_from_config(
-        loss_cfg,
-        data_config=config.data,
-        observation_heads_config=config.model.observation_heads,
-        input_window_length=config.model.input_window_length,
-        forecast_horizon=horizon,
-    )
-
-    return JointObservationLossSpec(
-        obs_weight_sum=float(criterion.obs_weight_sum),
-        ww_min_observed=int(criterion.ww_min_observed),
-        hosp_min_observed=int(criterion.hosp_min_observed),
-        cases_min_observed=int(criterion.cases_min_observed),
-        deaths_min_observed=int(criterion.deaths_min_observed),
-    )
 
 
 def _predict_univariate_baseline(
@@ -661,25 +535,6 @@ def _predict_sarimax_normal_baseline(
             )
             results[target_name].append(pred)
     return results
-
-
-def run_baseline_evaluation(
-    *,
-    config: EpiForecasterConfig,
-    output_dir: Path,
-    models: list[str] | None = None,
-    config_path: str | None = None,
-    split: str = "test",
-    seasonal_period: int = 7,
-) -> dict[str, Path]:
-    return run_same_slice_baseline_evaluation(
-        config=config,
-        output_dir=output_dir,
-        models=models,
-        config_path=config_path,
-        split=split,
-        seasonal_period=seasonal_period,
-    )
 
 
 _SUPERVISION_KEY_BY_TARGET = {
@@ -1497,13 +1352,7 @@ def run_same_slice_baseline_evaluation(
     )
     region_ids = list(getattr(dataset, "_region_ids", []) or [])
     region_labels = list(getattr(dataset, "_region_labels", []) or [])
-    target_views = _prepare_target_views(
-        dataset=dataset,
-        split_start=split_start,
-        split_end=split_end,
-        target_nodes=target_nodes,
-        include_sparsity_bins=False,
-    )
+    target_views = _prepare_target_views(dataset)
     global_medians = {
         target_name: _global_median_for_target(
             values=target_view.values,
