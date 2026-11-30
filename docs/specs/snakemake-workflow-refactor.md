@@ -354,6 +354,54 @@ and `run_support` read it. Replace `workflow.target` with flags.
     checks the terminal artifact and the active stages. `run_support` tests
     that use paths keep passing.
 
+### Implementation notes
+
+- `plan_run(config, run_root, *, source_root=None) -> RunPlan` in
+  `scripts/workflow/run_plan.py`. Deviation from answer 1: the optional
+  `source_root` keyword. Only the ablation kinds read a campaign file, and the
+  host source root in the config does not exist in the container. The
+  default is `run.source_root` of the config. `finalize-ablation` runs in the
+  container in `/workspace/source` and gives `Path.cwd()`, as `load_campaign`
+  already reads the campaign path relative to that directory.
+- `RunPlan` holds `kind`, `stages`, `terminal`, `run` (`RunPaths`),
+  `dependency_contracts` and the groups `training`, `evaluation`, `hpo`,
+  `ablation`, `crossval` and `preprocessing`. `CrossvalPaths.fold(id)` and
+  `suite_study_paths(run_root, name)` also give the Snakemake wildcard
+  patterns when the id or name is `{fold}` or `{study}`.
+  `evaluation_paths(directory, split, ...)` is the layout of one evaluation
+  directory; `evaluate_best` uses it too.
+- `derive_resources` writes the flag defaults: `evaluation.enabled: true` for
+  `train`, `evaluate`, `hpo` and `crossval`, and `preprocessing.promote: true`
+  for `preprocess`. It is the function that render and the golden tests call.
+  `plan_run` reads the flags without a fallback.
+- With `evaluation.enabled: false`, `evaluation` is not an active stage, so the
+  run has no evaluation dependency contract and no `evaluate_model` rule. The
+  former target `train` left both in the Snakefile but out of the DAG, so the
+  step commands do not change.
+- A cross-validation fold config sets `evaluation.enabled: true`, because a
+  fold is a `train` config that always evaluates.
+- Fix: the former Snakefile named the fold evaluation artifacts by file name
+  only, so `calibration/test_summary.json` became `test_summary.json`. The plan
+  keeps the path relative to the evaluation directory. No cross-validation
+  template sets `research_outputs`, so no golden changes.
+- `complete` now rejects a terminal artifact that is not the terminal of the
+  plan.
+- `crossval_fold_command` is deleted: the fold rules call `gpu_step`
+  directly. `StepBuilder.container_path` maps a host run path to
+  `/workspace/run`.
+- The plan keeps the earlier `.get(..., "run")` read of
+  `provenance.training_evidence_retention` and of `evaluation.split`, because
+  many hand-written test configs omit them. Render already writes the
+  retention default.
+- Follow-ups: rename `publication/receipt.json`,
+  `.state/preprocessed_published.done`, the rule `publish_preprocessed` and
+  the command `publish-preprocessed` to promotion terms; this changes the step
+  commands and the run layout. Collect the remaining kind facts of
+  `run_config` (`required_sections`, `_worker_count`, the close-out field of
+  the dispatch request) in the plan's kind table. Move the template test
+  helpers to one shared test module (`tests/test_workflow_run_plan.py` now
+  imports them from the golden test).
+
 ### Acceptance
 
 - The Snakefile has no `if/elif` on `workflow.kind` that works out paths.
