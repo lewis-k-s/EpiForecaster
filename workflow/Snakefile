@@ -3,25 +3,18 @@
 from pathlib import Path
 import shlex
 import sys
-import yaml
 
 sys.path.insert(0, str(Path(config["run"]["source_root"])))
 
-from scripts.workflow.run_config import (
-    RESEARCH_OUTPUT_FILES,
-    preprocessing_dataset_name,
-    validate_mn5_allocation,
-    workflow_kind,
-    workflow_target,
-)
-from scripts.workflow.pinned_inputs import EVALUATION, declared_inputs
+from scripts.workflow.pinned_inputs import declared_inputs
+from scripts.workflow.run_config import ABLATION_SUITE_WORKERS, validate_mn5_allocation
+from scripts.workflow.run_plan import ablation_study_paths, plan_run
 from workflow.common import (
     dependency_sources,
     read_source_inventory,
     source_fingerprint,
 )
 from workflow.steps import (
-    CONTAINER_RUN,
     StepBuilder,
     ablation_worker_arguments,
     hpo_worker_arguments,
@@ -30,37 +23,19 @@ from workflow.steps import (
 
 RUN_ROOT = Path(config["run"]["root"])
 SOURCE_ROOT = Path(config["run"]["source_root"])
-WORKFLOW_KIND = workflow_kind(config)
-WORKFLOW_TARGET = workflow_target(config)
-TRAINING_EVIDENCE_RETENTION = str(
-    config.get("provenance", {}).get("training_evidence_retention", "run")
-)
-if TRAINING_EVIDENCE_RETENTION not in {"run", "dvc"}:
-    raise ValueError(
-        "provenance.training_evidence_retention must be 'run' or 'dvc'"
-    )
 ALLOCATION = validate_mn5_allocation(config)
-TASKS = int(ALLOCATION["tasks"])
 CPUS_PER_TASK = int(ALLOCATION["cpus_per_task"])
 STEPS = StepBuilder.for_run(config, ALLOCATION)
-
-CONFIG_PATH = RUN_ROOT / "config.yaml"
-SOURCE_FILE_LIST = RUN_ROOT / ".state/source-files.bin"
-DISPATCH_REQUEST = RUN_ROOT / ".state/dispatch.tsv"
-PUBLISHED = RUN_ROOT / ".state/published.done"
+PLAN = plan_run(config, RUN_ROOT)
+WORKFLOW_KIND = PLAN.kind
+RUN = PLAN.run
 HOST_PYTHON = Path(sys.executable)
 
-PREPARED = RUN_ROOT / ".state/prepared.done"
-MANIFEST = RUN_ROOT / "manifest.yaml"
-PINNED_INPUTS = {
-    pinned.key: RUN_ROOT / pinned.relative
-    for pinned in declared_inputs(config, SOURCE_ROOT)
-}
-PREPARE_OUTPUTS = [str(PREPARED), str(MANIFEST), *map(str, PINNED_INPUTS.values())]
-DATA_STAGED = RUN_ROOT / ".state/data_staged.done"
-DATA_MANIFEST = RUN_ROOT / ".state/data_manifest.json"
-WORKERS_COMPLETE = RUN_ROOT / ".state/workers_complete.done"
-WORKFLOW_COMPLETE = RUN_ROOT / ".state/workflow.done"
+PREPARE_OUTPUTS = [
+    str(RUN.prepared),
+    str(RUN.manifest),
+    *(str(RUN_ROOT / pinned.relative) for pinned in declared_inputs(config, SOURCE_ROOT)),
+]
 DVC_POINTERS = [
     str(SOURCE_ROOT / str(target))
     for target in [
@@ -70,207 +45,15 @@ DVC_POINTERS = [
 ]
 
 SOURCE_INVENTORY = read_source_inventory(RUN_ROOT)
-ACTIVE_STAGES = {
-    "train": ("data", "training", "evaluation"),
-    "evaluate": ("data", "evaluation"),
-    "hpo": ("data", "hpo", "selection", "evaluation", "promotion"),
-    "ablation": ("data", "ablation"),
-    "ablation_suite": ("data", "ablation"),
-    "crossval": ("data", "crossval", "evaluation"),
-    "preprocess": ("data", "preprocessing"),
-}[WORKFLOW_KIND]
 STAGE_SOURCES = {
     stage: dependency_sources(SOURCE_ROOT, SOURCE_INVENTORY, config, stage)
-    for stage in ACTIVE_STAGES
+    for stage in PLAN.stages
 }
 STAGE_FINGERPRINTS = {
     stage: source_fingerprint(SOURCE_ROOT, sources)
     for stage, sources in STAGE_SOURCES.items()
 }
-DEPENDENCY_CONTRACTS = {
-    stage: RUN_ROOT / ".state/dependencies" / f"{stage}.json"
-    for stage in ACTIVE_STAGES
-}
-
-EVALUATION_DIR = RUN_ROOT / "outputs/evaluation"
-EVALUATION_SPLIT = str(config.get("evaluation", {}).get("split", "test"))
-EVALUATION_SUMMARY = EVALUATION_DIR / f"{EVALUATION_SPLIT}_summary.json"
-EVALUATION_NODE_METRICS = EVALUATION_DIR / f"{EVALUATION_SPLIT}_node_metrics.csv"
-EVALUATION_PER_HEAD_METRICS = (
-    EVALUATION_DIR / f"{EVALUATION_SPLIT}_node_metrics_per_head.csv"
-)
-EVALUATION_GRANULAR = EVALUATION_DIR / f"{EVALUATION_SPLIT}_granular.parquet"
-EVALUATION_MANIFEST = EVALUATION_DIR / "evaluation_manifest.json"
-EVALUATION_DONE = EVALUATION_DIR / ".done"
-EVALUATION_ARTIFACTS = [
-    str(EVALUATION_SUMMARY),
-    str(EVALUATION_NODE_METRICS),
-    str(EVALUATION_PER_HEAD_METRICS),
-]
-if bool(config.get("evaluation", {}).get("granular", False)):
-    EVALUATION_ARTIFACTS.append(str(EVALUATION_GRANULAR))
-
-if config.get("evaluation", {}).get("research_outputs", False):
-    EVALUATION_ARTIFACTS.extend(str(EVALUATION_DIR / name) for name in RESEARCH_OUTPUT_FILES)
-
-if WORKFLOW_KIND == "train":
-    training = config["training"]
-    TRAINING_ROOT = (
-        RUN_ROOT
-        / "outputs/training"
-        / str(training["experiment_name"])
-        / str(training["model_id"])
-    )
-    TRAINING_CHECKPOINT = TRAINING_ROOT / "checkpoints/best_model.pt"
-    TRAINING_MANIFEST = TRAINING_ROOT / "training_manifest.json"
-    TRAINING_PROVENANCE = TRAINING_ROOT / "training_provenance.json"
-    TRAINING_EVIDENCE_RECORD = (
-        RUN_ROOT
-        / "evidence/training"
-        / str(training["experiment_name"])
-        / str(training["model_id"])
-        / "retention.json"
-    )
-    TRAINING_EVIDENCE_TERMINAL = (
-        TRAINING_EVIDENCE_RECORD
-        if TRAINING_EVIDENCE_RETENTION == "dvc"
-        else TRAINING_PROVENANCE
-    )
-    TRAINING_DONE = RUN_ROOT / ".state/training.done"
-    EVALUATION_CHECKPOINT = TRAINING_CHECKPOINT
-    EVALUATION_PREREQUISITES = [str(TRAINING_EVIDENCE_TERMINAL)]
-    EVALUATION_CONTAINER_CHECKPOINT = (
-        CONTAINER_RUN / EVALUATION_CHECKPOINT.relative_to(RUN_ROOT)
-    )
-    DEFAULT_TERMINAL = (
-        TRAINING_EVIDENCE_TERMINAL
-        if WORKFLOW_TARGET == "train"
-        else EVALUATION_MANIFEST
-    )
-elif WORKFLOW_KIND == "evaluate":
-    EVALUATION_CHECKPOINT = PINNED_INPUTS[EVALUATION]
-    EVALUATION_PREREQUISITES = []
-    EVALUATION_CONTAINER_CHECKPOINT = (
-        CONTAINER_RUN / EVALUATION_CHECKPOINT.relative_to(RUN_ROOT)
-    )
-    DEFAULT_TERMINAL = EVALUATION_MANIFEST
-elif WORKFLOW_KIND == "hpo":
-    optuna_config = config["optuna"]
-    STUDY_NAME = str(optuna_config["study_name"])
-    STUDY_WORKERS = int(optuna_config["workers"])
-    WORKER_IDS = [f"{worker_id:03d}" for worker_id in range(STUDY_WORKERS)]
-    JOURNAL = RUN_ROOT / "optuna" / f"{STUDY_NAME}.journal"
-    CONTAINER_JOURNAL = CONTAINER_RUN / "optuna" / f"{STUDY_NAME}.journal"
-    STUDY_SUMMARY = RUN_ROOT / "optuna/study_summary.json"
-    BEST_CONFIG = RUN_ROOT / "optuna/best_config.yaml"
-    BEST_MODEL = RUN_ROOT / "outputs/best_model.pt"
-    SELECTION = RUN_ROOT / "outputs/selection.json"
-    PROMOTED = RUN_ROOT / ".state/promoted.done"
-    CHECKPOINTS_CLEANED = RUN_ROOT / ".state/checkpoints_cleaned.done"
-    PROMOTION_ROOT = str(config["promotion"]["root"])
-    EVALUATION_CHECKPOINT = BEST_MODEL
-    EVALUATION_PREREQUISITES = [str(SELECTION)]
-    EVALUATION_CONTAINER_CHECKPOINT = CONTAINER_RUN / BEST_MODEL.relative_to(RUN_ROOT)
-    DEFAULT_TERMINAL = CHECKPOINTS_CLEANED
-elif WORKFLOW_KIND == "ablation":
-    ablation_config = config["ablation"]
-    STUDY_NAME = str(ablation_config["study_name"])
-    STUDY_WORKERS = int(ablation_config["workers"])
-    WORKER_IDS = [f"{worker_id:03d}" for worker_id in range(STUDY_WORKERS)]
-    JOURNAL = RUN_ROOT / "optuna" / f"{STUDY_NAME}.journal"
-    CONTAINER_JOURNAL = CONTAINER_RUN / "optuna" / f"{STUDY_NAME}.journal"
-    ABLATION_OUTPUT_DIR = RUN_ROOT / "outputs/ablation_analysis"
-    ABLATION_MANIFEST = ABLATION_OUTPUT_DIR / "ablation_manifest.json"
-    campaign_document = yaml.safe_load(
-        (SOURCE_ROOT / str(ablation_config["campaign"])).read_text(encoding="utf-8")
-    )
-    if campaign_document.get("analysis", {}).get("kind") == "probabilistic_full_coverage":
-        ABLATION_REQUIRED = [
-            ABLATION_OUTPUT_DIR / "campaign_completeness_manifest.csv",
-            ABLATION_OUTPUT_DIR / "condition_scorecard.csv",
-        ]
-    else:
-        ABLATION_REQUIRED = [
-            ABLATION_OUTPUT_DIR / "seed_coverage_report.csv",
-            ABLATION_OUTPUT_DIR / "ablation_run_context.csv",
-            ABLATION_OUTPUT_DIR / "ablation_metrics_aggregated.csv",
-        ]
-    ABLATION_DONE = RUN_ROOT / ".state/ablation.done"
-    DEFAULT_TERMINAL = ABLATION_MANIFEST
-elif WORKFLOW_KIND == "ablation_suite":
-    suite = config["ablation_suite"]
-    SUITE_STUDIES = {study["study_name"]: study for study in suite["studies"]}
-    SUITE_NAMES = list(SUITE_STUDIES)
-    for study_name, study in SUITE_STUDIES.items():
-        campaign_path = SOURCE_ROOT / str(study["campaign"])
-        campaign_document = yaml.safe_load(campaign_path.read_text(encoding="utf-8"))
-        if campaign_document.get("campaign_id") != study_name:
-            raise ValueError(
-                f"Ablation suite study {study_name} must match its campaign_id"
-            )
-    SUITE_ROOT = RUN_ROOT / "outputs/ablation_analysis"
-    SUITE_MANIFEST = SUITE_ROOT / "suite_manifest.json"
-    DEFAULT_TERMINAL = SUITE_MANIFEST
-
-    def suite_previous_manifest(name):
-        index = SUITE_NAMES.index(name)
-        if index == 0:
-            return []
-        return [str(SUITE_ROOT / SUITE_NAMES[index - 1] / "ablation_manifest.json")]
-
-    def suite_worker_arguments(name):
-        options = {**SUITE_STUDIES[name], "timeout_s": suite["timeout_s"]}
-        return ablation_worker_arguments(config, options)
-elif WORKFLOW_KIND == "crossval":
-    crossval_config = config["crossval"]
-    STUDY_WORKERS = int(crossval_config["folds"])
-    WORKER_IDS = [f"{worker_id:03d}" for worker_id in range(STUDY_WORKERS)]
-    CROSSVAL_OUTPUT_DIR = (
-        RUN_ROOT / "outputs/crossval" / str(crossval_config["campaign_id"])
-    )
-    CROSSVAL_FOLD_METRICS = (
-        CROSSVAL_OUTPUT_DIR / f"{EVALUATION_SPLIT}_fold_metrics.csv"
-    )
-    CROSSVAL_AGGREGATE_METRICS = (
-        CROSSVAL_OUTPUT_DIR / f"{EVALUATION_SPLIT}_aggregate_metrics.csv"
-    )
-    CROSSVAL_MANIFEST = CROSSVAL_OUTPUT_DIR / "crossval_manifest.json"
-    CROSSVAL_FOLD_ROOT = CROSSVAL_OUTPUT_DIR / "fold-{fold}"
-    CROSSVAL_EVALUATION_ARTIFACTS = [
-        str(CROSSVAL_FOLD_ROOT / "outputs/evaluation" / Path(path).name)
-        for path in EVALUATION_ARTIFACTS
-    ]
-    CROSSVAL_DONE = RUN_ROOT / ".state/crossval.done"
-    DEFAULT_TERMINAL = CROSSVAL_MANIFEST
-elif WORKFLOW_KIND == "preprocess":
-    PREPROCESSING_DATASET_NAME = preprocessing_dataset_name(config)
-    PREPROCESSING_ROOT = RUN_ROOT / "outputs/preprocessing"
-    PREPROCESSING_EFFECTIVE_CONFIG = PREPROCESSING_ROOT / "effective_config.yaml"
-    PREPROCESSING_DATASET = (
-        PREPROCESSING_ROOT / f"{PREPROCESSING_DATASET_NAME}.zarr.zip"
-    )
-    PREPROCESSING_QA = PREPROCESSING_ROOT / "qa.json"
-    PREPROCESSING_DONE = PREPROCESSING_ROOT / ".preprocessed.done"
-    PREPROCESSING_POINTER = (
-        PREPROCESSING_ROOT / "publication" / f"{PREPROCESSING_DATASET_NAME}.zarr.zip.dvc"
-    )
-    PREPROCESSING_RECEIPT = PREPROCESSING_ROOT / "publication/receipt.json"
-    PREPROCESSING_PUBLISHED = RUN_ROOT / ".state/preprocessed_published.done"
-    DEFAULT_TERMINAL = (
-        PREPROCESSING_DONE
-        if WORKFLOW_TARGET == "preprocess_qa"
-        else PREPROCESSING_RECEIPT
-    )
-
-
-def crossval_fold_command(stage, fold):
-    if stage == "training":
-        return STEPS.gpu_step(
-            "crossval-train-fold", "--fold", fold, source_root=True
-        )
-    if stage == "evaluation":
-        return STEPS.gpu_step("crossval-evaluate-fold", "--fold", fold)
-    raise ValueError(f"Unknown cross-validation fold stage: {stage}")
+DEPENDENCY_CONTRACTS = PLAN.dependency_contracts
 
 
 def dependency_command(stage):
@@ -280,7 +63,7 @@ def dependency_command(stage):
         "scripts.workflow.run_support",
         "dependencies",
         "--config",
-        str(CONFIG_PATH),
+        str(RUN.config),
         "--source-root",
         str(SOURCE_ROOT),
         "--run-root",
@@ -297,7 +80,7 @@ def dependency_command(stage):
 
 rule all:
     input:
-        str(WORKFLOW_COMPLETE)
+        str(RUN.workflow_complete)
 
 
 include: "rules/common.smk"
@@ -306,4 +89,3 @@ include: "rules/evaluation.smk"
 include: "rules/studies.smk"
 include: "rules/promotion.smk"
 include: "rules/preprocessing.smk"
-include: "rules/targets.smk"

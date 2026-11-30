@@ -14,18 +14,20 @@ this skill and `docs/MN5_SNAKEMAKE.md` define the immutable workflow interface.
 
 Canonical/general-purpose templates:
 
-| Template | Kind | Target | Purpose |
+| Template | Kind | Terminal artifact | Purpose |
 | --- | --- | --- | --- |
-| `mn5_train.yaml` | `train` | `train` | single training |
-| `mn5_train_smoke.yaml` | `train` | `train_evaluate` | bounded train/evaluate acceptance |
-| `mn5_evaluate.yaml` | `evaluate` | `evaluate` | pinned-checkpoint evaluation |
-| `mn5_crossval.yaml` | `crossval` | `crossval` | persisted-fold cross-validation |
-| `mn5.yaml` | `hpo` | `hpo` | HPO |
-| `mn5_smoke.yaml` | `hpo` | `hpo` | bounded HPO acceptance |
-| `mn5_ablation.yaml` | `ablation` | `ablation` | ablation study |
-| `mn5_synth_pretrain.yaml` | `train` | `train` | synthetic pretraining |
+| `mn5_train.yaml` | `train` | training evidence (`evaluation.enabled: false`) | single training |
+| `mn5_train_smoke.yaml` | `train` | evaluation manifest | bounded train/evaluate acceptance |
+| `mn5_evaluate.yaml` | `evaluate` | evaluation manifest | pinned-checkpoint evaluation |
+| `mn5_crossval.yaml` | `crossval` | cross-validation manifest | persisted-fold cross-validation |
+| `mn5.yaml` | `hpo` | checkpoint cleanup marker | HPO |
+| `mn5_smoke.yaml` | `hpo` | checkpoint cleanup marker | bounded HPO acceptance |
+| `mn5_ablation.yaml` | `ablation` | ablation manifest | ablation study |
+| `mn5_synth_pretrain_reactive_n100.yaml` | `train` | evaluation manifest | synthetic pretraining |
 
-Targets are pinned before immutable preparation. Do not run configs under
+The stage flags `evaluation.enabled` (only `train` may set `false`) and
+`preprocessing.promote` (default `true`) are fixed before immutable
+preparation; `workflow.target` is removed. Do not run configs under
 `configs/production_only/` locally.
 Treat any specialized or one-off workflow template outside this matrix as an
 explicit reproduction/profiling interface and inspect it before use.

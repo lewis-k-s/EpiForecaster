@@ -8,7 +8,6 @@
 
 workflow:
   kind: train
-  target: train_evaluate
 
 dvc:
   targets:

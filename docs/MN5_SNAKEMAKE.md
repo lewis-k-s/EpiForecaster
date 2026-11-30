@@ -158,7 +158,7 @@ The allocation identity is `<job-id>_0`. Container executions add Slurm step
 and process rank, yielding `<job-id>_0_<step-id>_<rank>` and preventing scratch
 collisions between concurrent ranks.
 
-The manifest records the workflow kind and public target, Git SHA, exact source
+The manifest records the workflow kind, Git SHA, exact source
 snapshot SHA-256, DVC hashes, SIF SHA-256, workflow tooling key, Snakemake
 version and location, rendered config SHA-256, and immutable dispatch-request
 SHA-256. Study workflows also record their study identity.
@@ -193,12 +193,13 @@ NVIDIA device injection.
 
 The top-level Snakefile includes domain rules from `workflow/rules/`. Every
 scientific stage consumes a content-addressed dependency contract and the DVC
-data manifest. The public targets are:
+data manifest. `scripts/workflow/run_plan.py` gives the active stages, the
+terminal artifact and the artifact paths of a run. The Snakefile and
+`run_support` both read this run plan. The rules of each workflow kind are:
 
 ```text
-train:           prepare_run -> stage_data -> train_model
+train:           prepare_run -> stage_data -> train_model -> evaluate_model
 evaluate:        prepare_run -> stage_data -> evaluate_model
-train_evaluate:  train_model -> evaluate_model
 hpo:             initialize_study -> launch_optuna_workers -> select_best_trial
                  -> evaluate_model -> promote_best_model
                  -> cleanup_losing_checkpoints
@@ -236,9 +237,17 @@ header). The production config, the standing templates in `workflow/config/`
 and the campaigns `ablation_default_v2` and `ablation_smoke_v1`
 use `real_with_id_v2` with `configs/crossval/representative_10fold_pop3000.json`.
 
-`mn5_train.yaml` pins `workflow.target: train`, so its default terminal artifact
-is the training manifest and checkpoint. `train_evaluate` is the explicit
-composition when both stages are wanted. Training and HPO trials force
+Two stage flags select where a run stops. Render writes their defaults into
+the config:
+
+- `evaluation.enabled` (default `true`). Only a `train` run can set `false`.
+  The run then stops after training, and its terminal artifact is the
+  training evidence. `mn5_train.yaml` sets `false`.
+- `preprocessing.promote` (default `true`). With `false`, a `preprocess` run
+  stops after the dataset QA and does not push a DVC pointer.
+
+`workflow.target` is removed. Preparation rejects a template that sets it.
+Training and HPO trials force
 `training.run_final_evaluation=false`; evaluation is owned by the downstream
 rule. Ablation trials retain final test metrics because paired-seed aggregation
 consumes those per-trial artifacts.
@@ -496,9 +505,9 @@ drop does not stop it. `launcher.pid` holds the PID of this detached step. The
 allocation must have at least the requested runtime left, or the close-out
 lead time plus 60 seconds for runs with close-out.
 
-The selected public target is immutable after preparation. Choose `train` or
-`train_evaluate` in the template's `workflow.target` before `prepare`; `run`
-does not accept targets, overrides, or arbitrary Snakemake arguments.
+The stage flags are immutable after preparation. Set `evaluation.enabled` or
+`preprocessing.promote` in the template before `prepare`; `run` does not
+accept targets, overrides, or arbitrary Snakemake arguments.
 
 Select study templates explicitly:
 
@@ -542,9 +551,9 @@ bash scripts/workflow/mn5_workflow.sh unlock <run-id>
 bash scripts/workflow/mn5_workflow.sh run <run-id>
 ```
 
-Running the target pinned in the immutable config through the default `all`
-rule finishes with `.state/workflow.done`. Direct public targets expose their
-declared artifacts without rewriting that default receipt. Existing run
+The default `all` rule asks for `.state/workflow.done`, which
+`complete_workflow` writes after the terminal artifact of the run plan exists.
+Existing run
 directories and promotion destinations are never overwritten. Do not run
 `dvc gc` while any run or promoted artifact may reference the shared cache.
 

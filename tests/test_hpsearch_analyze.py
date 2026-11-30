@@ -246,6 +246,54 @@ def test_invalid_workflow_receipt_cannot_mark_run_complete(tmp_path: Path) -> No
     assert "Workflow completion kind does not match config" in data["run"]["issues"]
 
 
+@pytest.mark.parametrize(
+    ("config_workflow", "receipt_target", "target_issue"),
+    [
+        # A run made with the stage flags records no target.
+        ({"kind": "hpo"}, None, False),
+        # An old run record keeps its target, which must still match.
+        ({"kind": "hpo", "target": "hpo"}, "hpo", False),
+        ({"kind": "hpo", "target": "hpo"}, "evaluate", True),
+    ],
+)
+def test_workflow_receipt_target_is_checked_only_when_recorded(
+    tmp_path: Path,
+    config_workflow: dict,
+    receipt_target: str | None,
+    target_issue: bool,
+) -> None:
+    run_root = tmp_path / "run"
+    journal = run_root / "optuna/study.journal"
+    journal.parent.mkdir(parents=True)
+    _complete_trial(_study(journal), value=0.1)
+    (run_root / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"workflow": config_workflow, "optuna": {"study_name": "study"}}
+        )
+    )
+    terminal = run_root / ".state/checkpoints_cleaned.done"
+    terminal.parent.mkdir(parents=True)
+    terminal.write_text("{}")
+    receipt = {"workflow_kind": "hpo", "terminal_artifact": str(terminal)}
+    if receipt_target is not None:
+        receipt["workflow_target"] = receipt_target
+    (run_root / ".state/workflow.done").write_text(json.dumps(receipt))
+
+    data, _ = analyze_hpsearch(
+        run_root=run_root,
+        journal=None,
+        study_name=None,
+        top_n=5,
+        importance=False,
+    )
+
+    issue = "Workflow completion target does not match config"
+    assert (issue in data["run"]["issues"]) is target_issue
+    assert "Workflow completion terminal artifact is missing" not in data["run"][
+        "issues"
+    ]
+
+
 def test_direct_journal_requires_explicit_study_name(tmp_path: Path) -> None:
     journal = tmp_path / "study.journal"
     _study(journal)

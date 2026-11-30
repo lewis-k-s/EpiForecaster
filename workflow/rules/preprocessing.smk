@@ -1,16 +1,18 @@
-"""Immutable preprocessing and DVC publication for raw inputs."""
+"""Immutable preprocessing and DVC promotion for raw inputs."""
 
 
-if WORKFLOW_KIND == "preprocess":
+if PLAN.preprocessing is not None:
+    PREPROCESSING = PLAN.preprocessing
+
     rule preprocess_dataset:
         input:
-            data=str(DATA_MANIFEST),
+            data=str(RUN.data_manifest),
             dependencies=str(DEPENDENCY_CONTRACTS["preprocessing"]),
         output:
-            dataset=str(PREPROCESSING_DATASET),
-            config=str(PREPROCESSING_EFFECTIVE_CONFIG),
-            qa=str(PREPROCESSING_QA),
-            marker=str(PREPROCESSING_DONE),
+            dataset=str(PREPROCESSING.dataset),
+            config=str(PREPROCESSING.effective_config),
+            qa=str(PREPROCESSING.qa),
+            marker=str(PREPROCESSING.done),
         threads:
             CPUS_PER_TASK
         log:
@@ -23,20 +25,20 @@ if WORKFLOW_KIND == "preprocess":
 
     rule publish_preprocessed:
         input:
-            dataset=str(PREPROCESSING_DATASET),
-            marker=str(PREPROCESSING_DONE),
-            qa=str(PREPROCESSING_QA),
+            dataset=str(PREPROCESSING.dataset),
+            marker=str(PREPROCESSING.done),
+            qa=str(PREPROCESSING.qa),
         output:
-            pointer=str(PREPROCESSING_POINTER),
-            receipt=str(PREPROCESSING_RECEIPT),
-            marker=str(PREPROCESSING_PUBLISHED),
+            pointer=str(PREPROCESSING.pointer),
+            receipt=str(PREPROCESSING.receipt),
+            marker=str(PREPROCESSING.promoted),
         log:
             str(RUN_ROOT / "logs/publish_preprocessed.log")
         params:
             command=STEPS.dvc_step(
                 "publish-preprocessed",
                 mode="push",
-                promotion_root=str(PREPROCESSING_ROOT),
+                promotion_root=str(PREPROCESSING.root),
             )
         shell:
             "{params.command} > {log:q} 2>&1"

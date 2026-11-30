@@ -51,12 +51,12 @@ Zarr, and publish a new DVC pointer without modifying the source bundle or an
 existing artifact.
 
 ```bash
-# Single training (default workflow target)
+# Single training (mn5_train.yaml sets evaluation.enabled: false)
 bash scripts/workflow/mn5_workflow.sh prepare <run-id>
 bash scripts/workflow/mn5_workflow.sh run <run-id>
 
-# Compose training and evaluation in the same immutable run by setting
-# workflow.target: train_evaluate in a complete workflow config before prepare.
+# Training and evaluation in the same immutable run: use a complete workflow
+# config that keeps the default evaluation.enabled: true.
 bash scripts/workflow/mn5_workflow.sh prepare <run-id> \
   --config <train-evaluate-workflow-config.yaml>
 bash scripts/workflow/mn5_workflow.sh run <run-id>
@@ -87,8 +87,9 @@ cannot silently execute as a second from-scratch control.
 Use `workflow/config/mn5_synth_pretrain_control_smoke.yaml` as the exactly
 matched from-scratch smoke.
 
-The default target is single training. Pin `train_evaluate` or `evaluate` in a
-complete workflow config before preparation when evaluation is required. Use
+The default template trains only (`evaluation.enabled: false`). When evaluation
+is required, keep the default `evaluation.enabled: true` in a complete `train`
+workflow config, or use an `evaluate` config, before preparation. Use
 `--config workflow/config/mn5.yaml` for HPO or
 `--config workflow/config/mn5_ablation.yaml` for ablations. Direct production
 `train` and `eval` commands are implementation details of these Snakemake rules,

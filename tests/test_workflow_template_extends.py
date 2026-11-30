@@ -96,7 +96,7 @@ def test_template_resolves_and_passes_contract(path: Path) -> None:
 
 def test_ablation_smoke_overlay_resolves_to_frozen_mapping() -> None:
     assert load_template(Path("workflow/config/mn5_ablation_smoke.yaml")) == {
-        "workflow": {"kind": "ablation", "target": "ablation"},
+        "workflow": {"kind": "ablation"},
         "dvc": {
             "targets": [
                 "data/files/mobility.zarr.zip.dvc",

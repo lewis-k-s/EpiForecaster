@@ -4,7 +4,6 @@
 
 workflow:
   kind: hpo
-  target: hpo
 
 dvc:
   targets:

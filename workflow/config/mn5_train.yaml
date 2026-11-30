@@ -3,7 +3,6 @@
 
 workflow:
   kind: train
-  target: train
 
 dvc:
   targets:
@@ -21,6 +20,8 @@ training:
     - training.run_final_evaluation=false
 
 evaluation:
+  # Train only: the terminal artifact is the training evidence.
+  enabled: false
   split: test
   granular: true
   overrides:

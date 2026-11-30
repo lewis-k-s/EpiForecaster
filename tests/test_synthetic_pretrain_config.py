@@ -38,7 +38,8 @@ def test_synthetic_pretrain_production_emits_evaluation_diagnostics() -> None:
     config = yaml.safe_load(Path(N400_WORKFLOW).read_text())
     training = EpiForecasterConfig.load(Path(N400_TRAIN_CONFIG))
 
-    assert config["workflow"]["target"] == "train_evaluate"
+    # Render writes evaluation.enabled: true unless the template sets false.
+    assert config["evaluation"].get("enabled", True) is True
     assert config["evaluation"]["granular"] is True
     assert training.training.pathway_gradient_frequency == 500
 
@@ -49,11 +50,13 @@ def test_synthetic_pretrain_control_matches_real_training_contract() -> None:
     )
     canonical = yaml.safe_load(Path("workflow/config/mn5_train.yaml").read_text())
 
-    assert control["workflow"]["target"] == "train_evaluate"
+    assert control["evaluation"].get("enabled", True) is True
     assert control["training"]["base_config"] == canonical["training"]["base_config"]
     assert control["training"]["max_batches"] is None
     assert control["training"]["overrides"] == canonical["training"]["overrides"]
     assert control["dvc"] == canonical["dvc"]
+    # The canonical template trains only; the control also evaluates.
+    assert canonical["evaluation"].pop("enabled") is False
     assert control["evaluation"] == canonical["evaluation"]
     assert control["resources"] == canonical["resources"]
 

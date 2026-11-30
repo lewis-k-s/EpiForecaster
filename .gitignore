@@ -93,5 +93,8 @@ tmp/
 .codex/
 WATCHDOG.yml
 
+# Planning specs stay local; they do not go into pull requests
+specs/
+
 # Cluster-local notes
 PROD_RUN.md

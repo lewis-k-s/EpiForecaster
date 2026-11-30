@@ -45,6 +45,10 @@ class StepBuilder:
             execution_mode=os.environ.get("EPIFORECASTER_EXECUTION_MODE"),
         )
 
+    def container_path(self, host_path: Path) -> Path:
+        """Return the container path of a path under the host run root."""
+        return CONTAINER_RUN / host_path.relative_to(self.run_root)
+
     def gpu_step(
         self, command: str, *arguments: object, source_root: bool = False
     ) -> str:

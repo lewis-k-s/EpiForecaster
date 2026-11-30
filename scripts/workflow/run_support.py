@@ -47,19 +47,20 @@ from scripts.workflow.pinned_inputs import (
     run_inputs,
     verified_input,
 )
-from scripts.workflow.run_config import (
-    preprocessing_dataset_name,
-    validate_workflow_contract,
+from scripts.workflow.run_config import validate_workflow_contract
+from scripts.workflow.run_plan import (
+    FOLD_EXPERIMENT_NAME,
+    FOLD_MODEL_ID,
+    EvaluationOptions,
+    RunPlan,
+    evaluation_paths,
+    plan_run,
 )
 from training.training_dynamics import (
     DYNAMICS_ARTIFACT_NAME,
     DYNAMICS_MANIFEST_NAME,
     load_training_dynamics_identity,
 )
-
-# Packed sharded Zarr store (data.preprocess.zarr_layout.ZARR_ZIP_SUFFIX).
-# Kept local so host-side commands do not import the scientific stack.
-PROCESSED_DATASET_SUFFIX = ".zarr.zip"
 
 
 def sha256_file(path: Path) -> str:
@@ -182,6 +183,7 @@ def _container_digest(container: dict[str, Any]) -> str:
 def prepare_run(config_path: Path, source_root: Path, run_root: Path) -> Path:
     config = load_yaml(config_path)
     validate_workflow_contract(config)
+    run = plan_run(config, run_root, source_root=source_root).run
     configured_run = Path(str(config["run"]["root"]))
     configured_source = Path(str(config["run"]["source_root"]))
     if configured_run != run_root or configured_source != source_root:
@@ -228,9 +230,9 @@ def prepare_run(config_path: Path, source_root: Path, run_root: Path) -> Path:
         }
 
     config_sha256 = sha256_file(config_path)
-    dispatch_path = run_root / ".state/dispatch.tsv"
-    dispatch_digest_path = run_root / ".state/dispatch.tsv.sha256"
-    publication_path = run_root / ".state/published.done"
+    dispatch_path = run.dispatch_request
+    dispatch_digest_path = run.dispatch_digest
+    publication_path = run.bundle_ready
     for required in (dispatch_path, dispatch_digest_path, publication_path):
         if not required.is_file() or required.is_symlink():
             raise FileNotFoundError(f"Published run contract is missing: {required}")
@@ -267,7 +269,6 @@ def prepare_run(config_path: Path, source_root: Path, run_root: Path) -> Path:
     if installed_snakemake_location is None:
         raise RuntimeError("Snakemake is not installed in the coordinator environment")
     workflow_kind = str(config["workflow"]["kind"])
-    workflow_target = str(config["workflow"].get("target", workflow_kind))
     study_config = config.get("optuna") or config.get("ablation")
     crossval_config = config.get("crossval")
     identity = {
@@ -281,7 +282,6 @@ def prepare_run(config_path: Path, source_root: Path, run_root: Path) -> Path:
         "snakemake_config_sha256": config_sha256,
         "dispatch_request_sha256": dispatch_sha256,
         "workflow_kind": workflow_kind,
-        "workflow_target": workflow_target,
     }
     if isinstance(study_config, dict):
         identity["study_name"] = study_config["study_name"]
@@ -325,7 +325,6 @@ def prepare_run(config_path: Path, source_root: Path, run_root: Path) -> Path:
                 "EPIFORECASTER_EXECUTION_ATTEMPT_ID"
             ),
             "kind": workflow_kind,
-            "target": workflow_target,
             "python_version": platform.python_version(),
             "initial_coordinator_job_id": os.environ.get("SLURM_JOB_ID"),
             "initial_coordinator_step_id": os.environ.get("SLURM_STEP_ID"),
@@ -346,9 +345,9 @@ def prepare_run(config_path: Path, source_root: Path, run_root: Path) -> Path:
         if section in config:
             manifest[section] = config[section]
     manifest[MANIFEST_SECTION] = pinned.records
-    manifest_path = run_root / "manifest.yaml"
+    manifest_path = run.manifest
     write_yaml(manifest_path, manifest)
-    prepared_path = run_root / ".state/prepared.done"
+    prepared_path = run.prepared
     write_json(
         prepared_path,
         {
@@ -368,25 +367,6 @@ def _run(
     env: dict[str, str] | None = None,
 ) -> None:
     subprocess.run(command, cwd=cwd, env=env, check=True)
-
-
-def _safe_component(value: object, *, field: str) -> str:
-    component = str(value)
-    if not component or component in {".", ".."} or Path(component).name != component:
-        raise ValueError(f"{field} must be one safe path component: {component!r}")
-    return component
-
-
-def training_artifact_paths(
-    config: dict[str, Any], run_root: Path
-) -> tuple[Path, Path]:
-    training = config["training"]
-    experiment_name = _safe_component(
-        training["experiment_name"], field="training.experiment_name"
-    )
-    model_id = _safe_component(training["model_id"], field="training.model_id")
-    model_root = run_root / "outputs/training" / experiment_name / model_id
-    return model_root / "checkpoints/best_model.pt", model_root
 
 
 def _validate_resume_pair(resume_path: Path, best_path: Path) -> None:
@@ -425,7 +405,9 @@ def train_model(config_path: Path, source_root: Path, run_root: Path) -> Path:
     """Run one deterministic training entity and record its exact checkpoint."""
     config = load_yaml(config_path)
     training = config["training"]
-    checkpoint, model_root = training_artifact_paths(config, run_root)
+    plan = plan_run(config, run_root)
+    paths = plan.training
+    checkpoint, model_root = paths.checkpoint, paths.model_root
     base_config = source_root / str(training["base_config"])
     if not base_config.is_file():
         raise FileNotFoundError(f"Training config is missing: {base_config}")
@@ -450,7 +432,7 @@ def train_model(config_path: Path, source_root: Path, run_root: Path) -> Path:
         "training.run_final_evaluation=false",
     ]
     pins = {
-        pinned.key: verified_input(run_root / "manifest.yaml", pinned)
+        pinned.key: verified_input(plan.run.manifest, pinned)
         for pinned in run_inputs(config)
     }
     if TRAINING_INIT in pins:
@@ -476,7 +458,7 @@ def train_model(config_path: Path, source_root: Path, run_root: Path) -> Path:
         )
     training_dynamics = load_training_dynamics_identity(model_root)
 
-    training_manifest = model_root / "training_manifest.json"
+    training_manifest = paths.manifest
     training_record = {
         "schema_version": 1,
         "checkpoint": str(checkpoint),
@@ -488,7 +470,7 @@ def train_model(config_path: Path, source_root: Path, run_root: Path) -> Path:
         "completed_at": datetime.now(UTC).isoformat(),
     }
     write_json(training_manifest, training_record)
-    marker = run_root / ".state/training.done"
+    marker = paths.done
     write_json(
         marker,
         {
@@ -499,24 +481,17 @@ def train_model(config_path: Path, source_root: Path, run_root: Path) -> Path:
     return marker
 
 
-def _crossval_fold_root(config: dict[str, Any], run_root: Path, fold: int) -> Path:
-    campaign_id = _safe_component(
-        config["crossval"]["campaign_id"], field="crossval.campaign_id"
-    )
-    return run_root / "outputs/crossval" / campaign_id / f"fold-{fold:03d}"
-
-
 def _crossval_fold_config(config: dict[str, Any], fold: int) -> dict[str, Any]:
     options = config["crossval"]
     folds = int(options["folds"])
     if not 0 <= fold < folds:
         raise ValueError(f"Cross-validation fold {fold} is outside [0, {folds})")
     fold_config = copy.deepcopy(config)
-    fold_config["workflow"] = {"kind": "train", "target": "train_evaluate"}
+    fold_config["workflow"] = {"kind": "train"}
     fold_config["training"] = {
         "base_config": str(options["base_config"]),
-        "experiment_name": "training",
-        "model_id": "model",
+        "experiment_name": FOLD_EXPERIMENT_NAME,
+        "model_id": FOLD_MODEL_ID,
         "max_batches": options.get("max_batches"),
         "overrides": [
             *[str(value) for value in options.get("overrides", [])],
@@ -529,7 +504,7 @@ def _crossval_fold_config(config: dict[str, Any], fold: int) -> dict[str, Any]:
             f"training.seed={int(options['model_seed'])}",
         ],
     }
-    fold_config["evaluation"] = copy.deepcopy(config["evaluation"])
+    fold_config["evaluation"] = {**copy.deepcopy(config["evaluation"]), "enabled": True}
     return fold_config
 
 
@@ -548,28 +523,27 @@ def train_crossval_fold(
             f"Cross-validation split manifest is missing: {split_manifest}"
         )
     fold_config = _crossval_fold_config(config, fold)
-    fold_root = _crossval_fold_root(config, run_root, fold)
+    fold_paths = plan_run(config, run_root).crossval.fold(f"{fold:03d}")
     attempts = run_root / ".state/attempts/crossval" / f"fold-{fold:03d}/training"
     identity = {
         "config_sha256": sha256_file(config_path),
         "split_sha256": sha256_file(split_manifest),
         "fold": fold,
     }
-    fold_training_manifest = fold_root / "fold_training_manifest.json"
+    fold_training_manifest = fold_paths.training_fold_manifest
     if restore_attempt(attempts, identity, run_root):
         return fold_training_manifest
     attempt = new_attempt(attempts)
     attempt_config = attempt / "config.yaml"
     write_yaml(attempt_config, fold_config)
     train_model(attempt_config, source_root, attempt)
-    attempt_checkpoint, attempt_model_root = training_artifact_paths(
-        fold_config, attempt
-    )
-    attempt_training_manifest = attempt_model_root / "training_manifest.json"
+    attempt_training = plan_run(fold_config, attempt).training
+    attempt_checkpoint = attempt_training.checkpoint
+    attempt_training_manifest = attempt_training.manifest
     training_record = json.loads(attempt_training_manifest.read_text())
-    fold_config_path = fold_root / "config.yaml"
-    checkpoint, model_root = training_artifact_paths(fold_config, fold_root)
-    training_manifest = model_root / "training_manifest.json"
+    fold_config_path = fold_paths.config
+    checkpoint = fold_paths.training.checkpoint
+    training_manifest = fold_paths.training.manifest
     attempt_manifest = attempt / "fold_training_manifest.json"
     write_json(
         attempt_manifest,
@@ -612,12 +586,12 @@ def evaluate_crossval_fold(
     """Evaluate the exact checkpoint emitted by one cross-validation fold."""
     config = load_yaml(config_path)
     options = config["crossval"]
-    _crossval_fold_config(config, fold)
-    fold_root = _crossval_fold_root(config, run_root, fold)
-    fold_config_path = fold_root / "config.yaml"
-    fold_config = load_yaml(fold_config_path)
-    checkpoint, _ = training_artifact_paths(fold_config, fold_root)
-    training_fold_manifest_path = fold_root / "fold_training_manifest.json"
+    fold_config = _crossval_fold_config(config, fold)
+    fold_paths = plan_run(config, run_root).crossval.fold(f"{fold:03d}")
+    fold_root = fold_paths.root
+    fold_config_path = fold_paths.config
+    checkpoint = fold_paths.training.checkpoint
+    training_fold_manifest_path = fold_paths.training_fold_manifest
     training_fold_manifest = json.loads(training_fold_manifest_path.read_text())
     if int(training_fold_manifest["fold"]) != fold:
         raise ValueError(f"Cross-validation fold identity mismatch: {fold_root}")
@@ -649,7 +623,7 @@ def evaluate_crossval_fold(
         "training_sha256": sha256_file(training_fold_manifest_path),
         "fold": fold,
     }
-    fold_manifest = fold_root / "fold_manifest.json"
+    fold_manifest = fold_paths.fold_manifest
     if restore_attempt(attempts, identity, run_root):
         return fold_manifest
     attempt = new_attempt(attempts)
@@ -658,7 +632,7 @@ def evaluate_crossval_fold(
         attempt,
         checkpoint,
     )
-    evaluation_manifest = fold_root / "outputs/evaluation/evaluation_manifest.json"
+    evaluation_manifest = fold_paths.evaluation.manifest
     attempt_manifest = attempt / "fold_manifest.json"
     write_json(
         attempt_manifest,
@@ -682,7 +656,7 @@ def evaluate_crossval_fold(
     )
     artifacts = {
         fold_root / path.relative_to(attempt): path
-        for path in (attempt / "outputs/evaluation").rglob("*")
+        for path in plan_run(fold_config, attempt).evaluation.directory.rglob("*")
         if path.is_file()
     }
     artifacts[fold_manifest] = attempt_manifest
@@ -703,14 +677,15 @@ def finalize_crossval(config_path: Path, run_root: Path) -> Path:
     config = load_yaml(config_path)
     options = config["crossval"]
     folds = int(options["folds"])
+    paths = plan_run(config, run_root).crossval
     split = str(config["evaluation"]["split"])
-    output_dir = run_root / "outputs/crossval" / str(options["campaign_id"])
     fold_rows: list[dict[str, Any]] = []
     fold_records: list[dict[str, Any]] = []
 
     for fold in range(folds):
-        fold_root = _crossval_fold_root(config, run_root, fold)
-        fold_manifest_path = fold_root / "fold_manifest.json"
+        fold_paths = paths.fold(f"{fold:03d}")
+        fold_root = fold_paths.root
+        fold_manifest_path = fold_paths.fold_manifest
         fold_manifest = json.loads(fold_manifest_path.read_text())
         if int(fold_manifest["fold"]) != fold:
             raise ValueError(f"Cross-validation fold identity mismatch: {fold_root}")
@@ -724,7 +699,7 @@ def finalize_crossval(config_path: Path, run_root: Path) -> Path:
             if sha256_file(artifact) != expected_hash:
                 raise ValueError(f"Cross-validation {field} failed SHA-256: {artifact}")
 
-        summary_path = fold_root / "outputs/evaluation" / f"{split}_summary.json"
+        summary_path = fold_paths.evaluation.summary
         summary = json.loads(summary_path.read_text())
         for metric, value in sorted(_scalar_evaluation_metrics(summary).items()):
             fold_rows.append(
@@ -747,7 +722,7 @@ def finalize_crossval(config_path: Path, run_root: Path) -> Path:
             }
         )
 
-    fold_metrics = output_dir / f"{split}_fold_metrics.csv"
+    fold_metrics = paths.fold_metrics
     with fold_metrics.open("w", newline="") as handle:
         writer = csv.DictWriter(
             handle,
@@ -771,7 +746,7 @@ def finalize_crossval(config_path: Path, run_root: Path) -> Path:
                 "std": stdev(values) if len(values) > 1 else 0.0 if values else None,
             }
         )
-    aggregate_metrics = output_dir / f"{split}_aggregate_metrics.csv"
+    aggregate_metrics = paths.aggregate_metrics
     with aggregate_metrics.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=["metric", "folds", "mean", "std"])
         writer.writeheader()
@@ -790,7 +765,7 @@ def finalize_crossval(config_path: Path, run_root: Path) -> Path:
         )
     split_manifest_path, split_manifest_sha256 = split_manifest_identities.pop()
 
-    manifest = output_dir / "crossval_manifest.json"
+    manifest = paths.manifest
     write_json(
         manifest,
         {
@@ -812,7 +787,7 @@ def finalize_crossval(config_path: Path, run_root: Path) -> Path:
         },
     )
     write_json(
-        run_root / ".state/crossval.done",
+        paths.done,
         {"manifest": str(manifest), "manifest_sha256": sha256_file(manifest)},
     )
     return manifest
@@ -826,9 +801,10 @@ def stage_dvc(config_path: Path, source_root: Path, run_root: Path) -> None:
         config["dvc"]["targets"],
         run_root,
     )
+    run = plan_run(config, run_root, source_root=source_root).run
     write_json(
-        run_root / ".state/data_staged.done",
-        {"data_manifest": str(run_root / dvc_workspace.DATA_MANIFEST), **data_record},
+        run.data_staged,
+        {"data_manifest": str(run.data_manifest), **data_record},
     )
 
 
@@ -1013,7 +989,7 @@ def run_preprocessing(config_path: Path, source_root: Path, run_root: Path) -> P
     source_config = source_root / Path(str(preprocessing["base_config"]))
     effective = _load_preprocessing_document(source_config, source_root)
     effective["write_workers"] = int(preprocessing.get("write_workers", 1))
-    output_marker = run_root / "outputs/preprocessing/.preprocessed.done"
+    output_marker = plan_run(config, run_root).preprocessing.done
     attempts = run_root / ".state/attempts/preprocessing"
     identity = {"config_sha256": sha256_file(config_path), "effective": effective}
     # Normalize YAML dates for the JSON receipt comparison on a later attempt.
@@ -1056,10 +1032,10 @@ def _run_preprocessing_attempt(
     source_config: Path,
     local_root: Path | None,
 ) -> Path:
-    output_root = run_root / "outputs/preprocessing"
-    effective_config = output_root / "effective_config.yaml"
-    output_marker = output_root / ".preprocessed.done"
-    qa_path = output_root / "qa.json"
+    paths = plan_run(config, run_root).preprocessing
+    effective_config = paths.effective_config
+    output_marker = paths.done
+    qa_path = paths.qa
     build_root = attempt if local_root is None else local_root
     effective["output_path"] = str(build_root / "dataset")
     attempt_config = attempt / "effective_config.yaml"
@@ -1076,9 +1052,7 @@ def _run_preprocessing_attempt(
         raise ValueError(
             f"Preprocessing output must be a regular packed Zarr file: {built_dataset}"
         )
-    dataset_path = (
-        output_root / f"{preprocessing_dataset_name(config)}{PROCESSED_DATASET_SUFFIX}"
-    )
+    dataset_path = paths.dataset
 
     from data.epi_dataset import open_processed_dataset
 
@@ -1141,11 +1115,12 @@ def _run_preprocessing_attempt(
 def publish_preprocessed_dataset(config_path: Path, run_root: Path) -> Path:
     """Publish a QA-passed dataset as a run-owned DVC pointer."""
     config = load_yaml(config_path)
-    dataset_name = preprocessing_dataset_name(config)
-    dataset_pointer = f"{dataset_name}{PROCESSED_DATASET_SUFFIX}.dvc"
-    publication_payload = f"{dataset_name}{PROCESSED_DATASET_SUFFIX}"
-    output_root = run_root / "outputs/preprocessing"
-    marker_path = output_root / ".preprocessed.done"
+    plan = plan_run(config, run_root)
+    paths = plan.preprocessing
+    dataset_pointer = paths.pointer.name
+    publication_payload = paths.dataset.name
+    output_root = paths.root
+    marker_path = paths.done
     marker = json.loads(marker_path.read_text())
     dataset = Path(str(marker["dataset"])).resolve(strict=True)
     dataset.relative_to(output_root.resolve(strict=True))
@@ -1157,7 +1132,7 @@ def publish_preprocessed_dataset(config_path: Path, run_root: Path) -> Path:
     if sha256_file(qa_path) != str(marker["qa_sha256"]):
         raise ValueError("Preprocessing QA record changed before publication")
 
-    destination = output_root / "publication"
+    destination = paths.promotion_dir
     if destination.exists():
         if (
             destination.is_symlink()
@@ -1203,9 +1178,9 @@ def publish_preprocessed_dataset(config_path: Path, run_root: Path) -> Path:
             "container_digest": _container_digest(config["container"]),
             "input_dvc_hashes": {
                 target: str(record["md5"])
-                for target, record in json.loads(
-                    (run_root / ".state/data_manifest.json").read_text()
-                )["targets"].items()
+                for target, record in json.loads(plan.run.data_manifest.read_text())[
+                    "targets"
+                ].items()
             },
             "dvc_pointer": dataset_pointer,
             "dvc_md5": pointer_identity.md5,
@@ -1223,9 +1198,9 @@ def publish_preprocessed_dataset(config_path: Path, run_root: Path) -> Path:
         raise
     finally:
         shutil.rmtree(scratch_staging, ignore_errors=True)
-    receipt_path = destination / "receipt.json"
+    receipt_path = paths.receipt
     write_json(
-        run_root / ".state/preprocessed_published.done",
+        paths.promoted,
         {"receipt": str(receipt_path), "receipt_sha256": sha256_file(receipt_path)},
     )
     return receipt_path
@@ -1258,7 +1233,7 @@ def resolve_best_trial_artifacts(
     best = study.best_trial
     state_counts = Counter(trial.state.name for trial in study.trials)
 
-    trials_root = run_root / "optuna/trials"
+    trials_root = plan_run(config, run_root).hpo.trials_root
     expected_trial_dir = trial_directory(trials_root, study_name, best.number)
     recorded_trial_dir = best.user_attrs.get(TRIAL_DIR_ATTR)
     if not isinstance(recorded_trial_dir, str) or not recorded_trial_dir:
@@ -1358,10 +1333,11 @@ def evaluate_best(
     granular: bool,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = output_dir / f"{split}_summary.json"
-    node_metrics_path = output_dir / f"{split}_node_metrics.csv"
-    per_head_metrics_path = output_dir / f"{split}_node_metrics_per_head.csv"
-    granular_path = output_dir / f"{split}_granular.parquet"
+    paths = evaluation_paths(
+        output_dir, EvaluationOptions(split, granular, research_outputs=False)
+    )
+    summary_path = paths.summary
+    node_metrics_path = paths.node_metrics
     command = [
         sys.executable,
         "-m",
@@ -1384,9 +1360,7 @@ def evaluate_best(
     if granular:
         command.append("--granular")
     _run(command)
-    required_artifacts = [summary_path, node_metrics_path, per_head_metrics_path]
-    if granular:
-        required_artifacts.append(granular_path)
+    required_artifacts = list(paths.required)
     missing = [path for path in required_artifacts if not path.is_file()]
     if missing:
         rendered = ", ".join(str(path) for path in missing)
@@ -1399,7 +1373,7 @@ def evaluate_best(
         for path in output_dir.rglob("*")
         if path.is_file() and path.name not in {".done", "evaluation_manifest.json"}
     )
-    evaluation_manifest = output_dir / "evaluation_manifest.json"
+    evaluation_manifest = paths.manifest
     write_json(
         evaluation_manifest,
         {
@@ -1419,7 +1393,7 @@ def evaluate_best(
             "completed_at": datetime.now(UTC).isoformat(),
         },
     )
-    marker = output_dir / ".done"
+    marker = paths.done
     write_json(
         marker,
         {
@@ -1442,7 +1416,6 @@ def evaluate_research_model(
     from data.research_roles import load_role_manifest
     from evaluation.research_pipeline import write_research_outputs
     from models.configs import EpiForecasterConfig
-    from scripts.workflow.run_config import RESEARCH_OUTPUT_FILES
 
     workflow_config = load_yaml(config_path)
     validate_workflow_contract(workflow_config)
@@ -1475,11 +1448,12 @@ def evaluate_research_model(
         "role_manifest_sha256": role_hash,
     }
     attempts = run_root / ".state/attempts/research_evaluation"
-    destination = run_root / "outputs/evaluation"
+    planned = plan_run(workflow_config, run_root).evaluation
+    destination = planned.directory
     if restore_attempt(attempts, identity, run_root):
-        return destination / "evaluation_manifest.json"
+        return planned.manifest
     attempt = new_attempt(attempts)
-    output = attempt / "outputs/evaluation"
+    output = plan_run(workflow_config, attempt).evaluation.directory
     selection_manifest = evaluate_best(checkpoint_path, output, "val", overrides, True)
     shutil.copy2(selection_manifest, output / "selection_evaluation_manifest.json")
     evaluate_best(checkpoint_path, output / "calibration", "test", overrides, True)
@@ -1491,13 +1465,7 @@ def evaluate_research_model(
         calibration_path=output / "calibration/test_granular.parquet",
         output_dir=output,
     )
-    required = {
-        "val_summary.json",
-        "val_node_metrics.csv",
-        "val_node_metrics_per_head.csv",
-        "val_granular.parquet",
-        *RESEARCH_OUTPUT_FILES,
-    }
+    required = {str(path.relative_to(destination)) for path in planned.artifacts}
     missing = sorted(name for name in required if not (output / name).is_file())
     if missing:
         raise FileNotFoundError(f"Research evaluation is incomplete: {missing}")
@@ -1531,7 +1499,7 @@ def evaluate_research_model(
     write_json(
         output / ".done",
         {
-            "evaluation_manifest": str(destination / "evaluation_manifest.json"),
+            "evaluation_manifest": str(planned.manifest),
             "checkpoint_sha256": checkpoint_hash,
         },
     )
@@ -1545,7 +1513,7 @@ def evaluate_research_model(
         },
         run_root,
     )
-    return destination / "evaluation_manifest.json"
+    return planned.manifest
 
 
 def evaluate_configured_model(
@@ -1556,6 +1524,7 @@ def evaluate_configured_model(
     """Evaluate one explicitly selected checkpoint as a standalone DAG entity."""
     config = load_yaml(config_path)
     evaluation = config["evaluation"]
+    plan = plan_run(config, run_root)
     if checkpoint_path.is_symlink():
         raise ValueError(
             f"Evaluation checkpoint must be a regular non-symlink file: {checkpoint_path}"
@@ -1567,7 +1536,7 @@ def evaluate_configured_model(
         )
     if str(config["workflow"]["kind"]) == "evaluate":
         (evaluation_input,) = run_inputs(config)
-        pinned = verified_input(run_root / "manifest.yaml", evaluation_input)
+        pinned = verified_input(plan.run.manifest, evaluation_input)
         if resolved_checkpoint != pinned.path.resolve(strict=True):
             raise ValueError(
                 "Evaluation-only workflow must consume its pinned checkpoint: "
@@ -1577,7 +1546,7 @@ def evaluate_configured_model(
         return evaluate_research_model(config_path, run_root, resolved_checkpoint)
     return evaluate_best(
         resolved_checkpoint,
-        run_root / "outputs/evaluation",
+        plan.evaluation.directory,
         str(evaluation["split"]),
         [str(value) for value in evaluation.get("overrides", [])],
         bool(evaluation.get("granular", False)),
@@ -1603,28 +1572,27 @@ def finalize_ablation(
     from evaluation.ablation_probabilistic_analysis import campaign_analysis_spec
 
     config = load_yaml(config_path)
+    # The step runs in the source root, where the campaign paths are relative.
+    plan = plan_run(config, run_root, source_root=Path.cwd())
+    paths = plan.ablation.study(study_name)
     if study_name is None:
         ablation = config["ablation"]
-        output_dir = run_root / "outputs/ablation_analysis"
-        stale_marker = run_root / ".state/workers_complete.done"
-        marker = run_root / ".state/ablation.done"
     else:
-        studies = config["ablation_suite"]["studies"]
         ablation = next(
-            (study for study in studies if study["study_name"] == study_name), None
+            study
+            for study in config["ablation_suite"]["studies"]
+            if study["study_name"] == study_name
         )
-        if ablation is None:
-            raise ValueError(f"Unknown ablation suite study: {study_name}")
-        output_dir = run_root / "outputs/ablation_analysis" / study_name
-        stale_marker = run_root / ".state/ablation_suite" / f"{study_name}.workers.done"
-        marker = run_root / ".state/ablation_suite" / f"{study_name}.done"
+    output_dir = paths.output_dir
+    stale_marker = paths.workers_done
+    marker = paths.done
     smoketest = bool(ablation.get("smoketest", False))
     study = optuna.load_study(
         study_name=str(ablation["study_name"]),
         storage=JournalStorage(JournalFileBackend(str(journal_path))),
     )
     campaign = bind_pinned_init_checkpoints(
-        load_campaign(Path(str(ablation["campaign"]))), run_root / "manifest.yaml"
+        load_campaign(Path(str(ablation["campaign"]))), plan.run.manifest
     )
     if not is_study_complete(study, campaign, smoketest=smoketest):
         state_counts = Counter(trial.state.name for trial in study.trials)
@@ -1666,17 +1634,9 @@ def finalize_ablation(
         command.append("--smoketest")
     _run(command)
 
-    if campaign_analysis_spec(campaign) is not None:
-        required_artifacts = [
-            output_dir / "campaign_completeness_manifest.csv",
-            output_dir / "condition_scorecard.csv",
-        ]
-    else:
-        required_artifacts = [
-            output_dir / "seed_coverage_report.csv",
-            output_dir / "ablation_run_context.csv",
-            output_dir / "ablation_metrics_aggregated.csv",
-        ]
+    # Validate the analysis declaration; the plan already chose the outputs.
+    campaign_analysis_spec(campaign)
+    required_artifacts = list(paths.required)
     missing = [path for path in required_artifacts if not path.is_file()]
     if missing:
         rendered = ", ".join(str(path) for path in missing)
@@ -1688,7 +1648,7 @@ def finalize_ablation(
         for path in output_dir.rglob("*")
         if path.is_file() and path.name != "ablation_manifest.json"
     )
-    ablation_manifest = output_dir / "ablation_manifest.json"
+    ablation_manifest = paths.manifest
     write_json(
         ablation_manifest,
         {
@@ -1729,11 +1689,11 @@ def finalize_ablation(
 def finalize_ablation_suite(config_path: Path, run_root: Path) -> Path:
     """Bind all completed campaign analyses to one suite manifest."""
     config = load_yaml(config_path)
-    studies = config["ablation_suite"]["studies"]
+    suite = plan_run(config, run_root).ablation
     entries = []
-    for study in studies:
-        name = str(study["study_name"])
-        path = run_root / "outputs/ablation_analysis" / name / "ablation_manifest.json"
+    for study in suite.studies:
+        name = study.name
+        path = study.manifest
         if not path.is_file():
             raise FileNotFoundError(f"Ablation suite study is incomplete: {path}")
         manifest = json.loads(path.read_text())
@@ -1748,7 +1708,7 @@ def finalize_ablation_suite(config_path: Path, run_root: Path) -> Path:
                 "manifest_sha256": sha256_file(path),
             }
         )
-    output = run_root / "outputs/ablation_analysis/suite_manifest.json"
+    output = suite.suite_manifest
     write_json(
         output,
         {
@@ -1771,14 +1731,16 @@ def complete_workflow(
         raise FileNotFoundError(
             f"Terminal workflow artifact is missing: {terminal_artifact}"
         )
-    marker = run_root / ".state/workflow.done"
+    plan = plan_run(config, run_root)
+    if terminal_artifact != plan.terminal:
+        raise ValueError(
+            f"Terminal artifact {terminal_artifact} is not the planned {plan.terminal}"
+        )
+    marker = plan.run.workflow_complete
     write_json(
         marker,
         {
-            "workflow_kind": config["workflow"]["kind"],
-            "workflow_target": config["workflow"].get(
-                "target", config["workflow"]["kind"]
-            ),
+            "workflow_kind": plan.kind,
             "terminal_artifact": str(terminal_artifact),
             "completed_at": datetime.now(UTC).isoformat(),
         },
@@ -1820,10 +1782,11 @@ def select_best_trial(
 ) -> Path:
     """Resolve and copy the exact best-trial checkpoint without evaluating it."""
     config = load_yaml(config_path)
-    summary_path = run_root / "optuna/study_summary.json"
-    best_config_path = run_root / "optuna/best_config.yaml"
-    selected_checkpoint_path = run_root / "outputs/best_model.pt"
-    selection_path = run_root / "outputs/selection.json"
+    paths = plan_run(config, run_root).hpo
+    summary_path = paths.study_summary
+    best_config_path = paths.best_config
+    selected_checkpoint_path = paths.best_model
+    selection_path = paths.selection
 
     selected = resolve_best_trial_artifacts(
         config_path,
@@ -1868,21 +1831,23 @@ def select_best_trial(
 def cleanup_study_checkpoints(config_path: Path, run_root: Path) -> Path:
     """Delete non-winning HPO checkpoints after evaluation and promotion."""
     config = load_yaml(config_path)
-    promoted = run_root / ".state/promoted.done"
+    paths = plan_run(config, run_root).hpo
+    promoted = paths.promoted
     if not promoted.is_file():
         raise FileNotFoundError(
             f"HPO checkpoint cleanup requires successful promotion: {promoted}"
         )
-    selection_path = run_root / "outputs/selection.json"
+    selection_path = paths.selection
     selection = json.loads(selection_path.read_text())
     selected_trial_dir = Path(str(selection["source_trial_dir"]))
     selected_checkpoint = Path(str(selection["selected_checkpoint"]))
     expected_sha256 = str(selection["selected_checkpoint_sha256"])
     if sha256_file(selected_checkpoint) != expected_sha256:
         raise ValueError("Selected checkpoint changed before HPO cleanup")
-    trials_root = run_root / "optuna/trials" / str(config["optuna"]["study_name"])
-    deleted = delete_losing_trial_checkpoints(trials_root, selected_trial_dir)
-    marker = run_root / ".state/checkpoints_cleaned.done"
+    deleted = delete_losing_trial_checkpoints(
+        paths.trials_root / str(config["optuna"]["study_name"]), selected_trial_dir
+    )
+    marker = paths.checkpoints_cleaned
     write_json(
         marker,
         {
@@ -1906,10 +1871,14 @@ def _validated_regular_file(path: Path, root: Path, *, label: str) -> Path:
     return resolved
 
 
-def _promotion_integrity(run_root: Path) -> dict[str, str]:
-    """Validate selected-model and evaluation evidence before publication."""
+def _promotion_integrity(plan: RunPlan) -> dict[str, str]:
+    """Validate selected-model and evaluation evidence before promotion.
+
+    The keys are the artifact paths relative to the run root.
+    """
+    run_root = plan.run.root
     selection_path = _validated_regular_file(
-        run_root / "outputs/selection.json", run_root, label="Selection record"
+        plan.hpo.selection, run_root, label="Selection record"
     )
     selection = json.loads(selection_path.read_text())
     selected_checkpoint = _validated_regular_file(
@@ -1917,7 +1886,7 @@ def _promotion_integrity(run_root: Path) -> dict[str, str]:
         run_root,
         label="Selected checkpoint",
     )
-    expected_checkpoint = (run_root / "outputs/best_model.pt").resolve(strict=True)
+    expected_checkpoint = plan.hpo.best_model.resolve(strict=True)
     if selected_checkpoint != expected_checkpoint:
         raise ValueError(
             "Selection record does not identify the canonical checkpoint: "
@@ -1937,9 +1906,9 @@ def _promotion_integrity(run_root: Path) -> dict[str, str]:
     if recorded_hashes != {selected_sha256} or source_sha256 != selected_sha256:
         raise ValueError("Selected checkpoint failed promotion SHA-256 validation")
 
-    evaluation_dir = (run_root / "outputs/evaluation").resolve(strict=True)
+    evaluation_dir = plan.evaluation.directory.resolve(strict=True)
     evaluation_manifest_path = _validated_regular_file(
-        evaluation_dir / "evaluation_manifest.json",
+        plan.evaluation.manifest,
         evaluation_dir,
         label="Evaluation manifest",
     )
@@ -1953,7 +1922,8 @@ def _promotion_integrity(run_root: Path) -> dict[str, str]:
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("Evaluation manifest contains no artifacts")
 
-    hashes = {"outputs/best_model.pt": selected_sha256}
+    evaluation_key = plan.evaluation.directory.relative_to(run_root).as_posix()
+    hashes = {_best_model_key(plan): selected_sha256}
     for artifact in artifacts:
         if not isinstance(artifact, dict):
             raise ValueError("Malformed evaluation artifact record")
@@ -1970,8 +1940,12 @@ def _promotion_integrity(run_root: Path) -> dict[str, str]:
             raise ValueError(
                 f"Evaluation artifact failed SHA-256 validation: {relative}"
             )
-        hashes[f"outputs/evaluation/{relative.as_posix()}"] = observed
+        hashes[f"{evaluation_key}/{relative.as_posix()}"] = observed
     return hashes
+
+
+def _best_model_key(plan: RunPlan) -> str:
+    return plan.hpo.best_model.relative_to(plan.run.root).as_posix()
 
 
 def _tree_hashes(root: Path) -> dict[str, str]:
@@ -1995,11 +1969,15 @@ def retain_training_evidence(
     resolved_model = model_root.resolve(strict=True)
     resolved_model.relative_to(resolved_run)
     training = config["training"]
-    experiment_name = _safe_component(
-        training["experiment_name"], field="training.experiment_name"
-    )
-    model_id = _safe_component(training["model_id"], field="training.model_id")
-    destination = run_root / "evidence/training" / experiment_name / model_id
+    experiment_name = str(training["experiment_name"])
+    model_id = str(training["model_id"])
+    paths = plan_run(config, run_root).training
+    if paths.evidence_record is None:
+        raise ValueError(
+            "Training evidence retention requires "
+            "provenance.training_evidence_retention: dvc"
+        )
+    destination = paths.evidence_record.parent
     if destination.exists():
         raise FileExistsError(
             "Training evidence destination already exists and will not be "
@@ -2072,7 +2050,7 @@ def retain_training_evidence(
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
-    retention_path = destination / "retention.json"
+    retention_path = paths.evidence_record
     write_json(
         run_root / ".state/training_evidence_retained.done",
         {
@@ -2092,29 +2070,34 @@ def promote_artifacts(config_path: Path, run_root: Path) -> Path:
         raise FileExistsError(
             f"Promotion destination already exists and will not be overwritten: {destination}"
         )
-    integrity_hashes = _promotion_integrity(run_root)
+    plan = plan_run(config, run_root)
+    hpo = plan.hpo
+    integrity_hashes = _promotion_integrity(plan)
     promotion_root.mkdir(parents=True, exist_ok=True)
     staging = promotion_root / f".{run_id}.staging-{os.getpid()}"
     artifacts = staging / "artifacts"
     artifacts.mkdir(parents=True)
 
     selected_files = {
-        run_root / "manifest.yaml": artifacts / "manifest.yaml",
-        run_root / "optuna/study_summary.json": artifacts / "study_summary.json",
-        run_root / "optuna/best_config.yaml": artifacts / "best_config.yaml",
-        run_root / "outputs/best_model.pt": artifacts / "best_model.pt",
-        run_root / "outputs/selection.json": artifacts / "selection.json",
+        source: artifacts / source.name
+        for source in (
+            plan.run.manifest,
+            hpo.study_summary,
+            hpo.best_config,
+            hpo.best_model,
+            hpo.selection,
+        )
     }
     for source, target in selected_files.items():
         _validated_regular_file(source, run_root, label="Promotion artifact")
         shutil.copy2(source, target)
     data_manifest_source = _validated_regular_file(
-        run_root / ".state/data_manifest.json", run_root, label="Data manifest"
+        plan.run.data_manifest, run_root, label="Data manifest"
     )
     shutil.copy2(data_manifest_source, artifacts / "data_manifest.json")
-    dependencies_source = run_root / ".state/dependencies"
+    dependencies_source = plan.run.dependencies
     dependencies_hashes = _tree_hashes(dependencies_source)
-    evaluation_source = run_root / "outputs/evaluation"
+    evaluation_source = plan.evaluation.directory
     evaluation_hashes = _tree_hashes(evaluation_source)
     shutil.copytree(dependencies_source, artifacts / "dependencies")
     shutil.copytree(evaluation_source, artifacts / "evaluation")
@@ -2132,7 +2115,7 @@ def promote_artifacts(config_path: Path, run_root: Path) -> Path:
         raise ValueError("Promotion staging changed evaluation artifacts")
     if (
         sha256_file(artifacts / "best_model.pt")
-        != integrity_hashes["outputs/best_model.pt"]
+        != integrity_hashes[_best_model_key(plan)]
     ):
         raise ValueError("Promotion staging changed the selected checkpoint")
 
@@ -2145,7 +2128,7 @@ def promote_artifacts(config_path: Path, run_root: Path) -> Path:
             "run_id": run_id,
             "destination": str(destination),
             "dvc_pointer": str(destination / "artifacts.dvc"),
-            "manifest_identity": load_yaml(run_root / "manifest.yaml")["identity"],
+            "manifest_identity": load_yaml(plan.run.manifest)["identity"],
         }
         write_json(staging / "promotion.json", promotion_record)
         staging.rename(destination)
@@ -2153,7 +2136,7 @@ def promote_artifacts(config_path: Path, run_root: Path) -> Path:
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
-    marker = run_root / ".state/promoted.done"
+    marker = hpo.promoted
     write_json(marker, promotion_record)
     return marker
 

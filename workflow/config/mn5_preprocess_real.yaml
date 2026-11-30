@@ -23,7 +23,6 @@
 
 workflow:
   kind: preprocess
-  target: preprocess
 
 dvc:
   targets:
