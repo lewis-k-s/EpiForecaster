@@ -200,24 +200,42 @@ def startup_report(
     heads = config.model.observation_heads
     if heads:
         lines.append("  Observation Heads:")
-        for label, head in (
-            ("Wastewater", "ww"),
-            ("Hospital", "hosp"),
-            ("Cases", "cases"),
-            ("Deaths", "deaths"),
-        ):
-            line = (
-                f"    - {f'{label}:':<11} "
-                f"kernel={getattr(heads, f'kernel_length_{head}')}, "
-                f"learnable={getattr(heads, f'learnable_kernel_{head}')}, "
-                f"mode={getattr(heads, f'kernel_parameterization_{head}')}"
+        kernels = (
+            (
+                "Wastewater",
+                heads.kernel_length_ww,
+                heads.learnable_kernel_ww,
+                heads.kernel_parameterization_ww,
+                "",
+            ),
+            (
+                "Hospital",
+                heads.kernel_length_hosp,
+                heads.learnable_kernel_hosp,
+                heads.kernel_parameterization_hosp,
+                "",
+            ),
+            (
+                "Cases",
+                heads.kernel_length_cases,
+                heads.learnable_kernel_cases,
+                heads.kernel_parameterization_cases,
+                "",
+            ),
+            (
+                "Deaths",
+                heads.kernel_length_deaths,
+                heads.learnable_kernel_deaths,
+                heads.kernel_parameterization_deaths,
+                f", gamma=({heads.kernel_gamma_shape_deaths}, "
+                f"{heads.kernel_gamma_scale_deaths})",
+            ),
+        )
+        for label, length, learnable, mode, extra in kernels:
+            lines.append(
+                f"    - {f'{label}:':<11} kernel={length}, "
+                f"learnable={learnable}, mode={mode}{extra}"
             )
-            if head == "deaths":
-                line += (
-                    f", gamma=({heads.kernel_gamma_shape_deaths}, "
-                    f"{heads.kernel_gamma_scale_deaths})"
-                )
-            lines.append(line)
         lines.append(
             f"    - Residual:   mode={heads.residual_mode}, scale={heads.residual_scale}"
         )

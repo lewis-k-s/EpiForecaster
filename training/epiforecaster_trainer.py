@@ -18,7 +18,7 @@ import random
 import time
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import torch
@@ -47,7 +47,7 @@ from models.checkpoint_restore import (
     restore_residual_budget,
     restore_weights,
 )
-from models.configs import EpiForecasterConfig, resolve_residual_schedule_phase
+from models.configs import EpiForecasterConfig
 from models.epiforecaster import EpiForecaster
 from training.checkpoints import (
     CheckpointKind,
@@ -92,7 +92,12 @@ from training.run_setup import (
     stage_datasets,
     startup_report,
 )
-from training.schedulers import compute_scheduler_steps
+from training.schedulers import (
+    TransitionWarmup,
+    compute_scheduler_steps,
+    curriculum_phase_index,
+    residual_schedule_state,
+)
 from training.training_dynamics import (
     TrainingDynamicsWriter,
     append_block_build_record,
@@ -352,10 +357,7 @@ class EpiForecasterTrainer:
         self.nan_loss_triggered = False
         self.metric_artifacts: dict[str, Path] = {}
         self._last_node_mae: dict[str, dict[int, float]] = {}
-        self._last_curriculum_phase_idx: int | None = None
-        self._lr_warmup_remaining = 0
-        # The learning rate to restore once the transition warmup ends.
-        self._lr_warmup_target_lr = 0.0
+        self._lr_warmup = TransitionWarmup(CURRICULUM_LR_WARMUP_STEPS)
         # Active observation-residual budget phase provenance.
         self._active_residual_schedule_state: dict[str, Any] | None = None
         self.gradient_debugger = self._make_gradient_debugger()
@@ -490,6 +492,11 @@ class EpiForecasterTrainer:
                 allow_val_change=True,
             )
 
+    def _require_run_dir(self) -> Path:
+        if self.experiment_dir is None:
+            raise RuntimeError("experiment_dir not set; set up the run directory first")
+        return self.experiment_dir
+
     def _write_mobility_diagnostics(self, run_dir: Path) -> None:
         write_mobility_diagnostics(
             run_dir,
@@ -559,10 +566,10 @@ class EpiForecasterTrainer:
         logger.info("Resumed from checkpoint: %s", checkpoint_path)
 
     def _setup_training_dynamics(self) -> None:
-        assert self.experiment_dir is not None
+        run_dir = self._require_run_dir()
         training = self.config.training
         self.training_dynamics_writer = TrainingDynamicsWriter(
-            self.experiment_dir,
+            run_dir,
             progress_log_frequency=training.progress_log_frequency,
             grad_norm_log_frequency=training.grad_norm_log_frequency,
             mobility_enabled=bool(self.config.model.type.mobility),
@@ -576,9 +583,8 @@ class EpiForecasterTrainer:
 
     def _append_block_build_record(self, record: dict[str, Any]) -> None:
         """Append one block-pipeline profiling record, with the global step."""
-        assert self.experiment_dir is not None
         append_block_build_record(
-            self.experiment_dir, {**record, "global_step": self.global_step}
+            self._require_run_dir(), {**record, "global_step": self.global_step}
         )
 
     def _setup_profiler(self) -> profile:
@@ -796,7 +802,7 @@ class EpiForecasterTrainer:
         weights of the last epoch. Returns the W&B test summary.
         """
         assert self.val_loader is not None and self.test_loader is not None
-        assert self.experiment_dir is not None
+        run_dir = self._require_run_dir()
         best_path = self._load_best_model_for_final_evaluation()
         val_loss, val_metrics, _ = self._evaluate_split(
             self.val_loader,
@@ -813,7 +819,7 @@ class EpiForecasterTrainer:
         self._write_aggregate_csvs("test", test_metrics)
         # Run-level latent indicators exist only here, not in the CSVs.
         self.metric_artifacts["test_summary"] = write_evaluation_summary(
-            self.experiment_dir / "test_summary.json",
+            run_dir / "test_summary.json",
             checkpoint=best_path,
             split="test",
             eval_loss=test_loss,
@@ -860,55 +866,23 @@ class EpiForecasterTrainer:
             self.wandb_run.summary[key] = value
         self.wandb_run.finish()
 
-    def _detect_curriculum_transition(self) -> bool:
-        """Whether this epoch starts a new curriculum phase."""
-        if self.curriculum_sampler is None or not hasattr(
-            self.curriculum_sampler, "config"
-        ):
-            return False
-        current = next(
-            (
-                index
-                for index, phase in enumerate(self.curriculum_sampler.config.schedule)
-                if phase.start_epoch <= self.current_epoch < phase.end_epoch
-            ),
-            None,
-        )
-        if current is None:
-            return False
-        transition = (
-            self._last_curriculum_phase_idx is not None
-            and current != self._last_curriculum_phase_idx
-        )
-        self._last_curriculum_phase_idx = current
-        return transition
-
     def _apply_residual_schedule_for_epoch(self, epoch: int) -> None:
-        """Apply the observation-residual budget of ``epoch`` before its batches.
-
-        A disabled schedule restores the unrestricted residual path.
-        """
+        """Apply the observation-residual budget of ``epoch`` before its batches."""
         schedule = self.config.training.residual_schedule
-        phase_index, phase = resolve_residual_schedule_phase(schedule, epoch)
-        fraction = None if phase is None else float(phase.max_log_location_fraction)
+        state = residual_schedule_state(schedule, epoch)
+        fraction = state["effective_max_log_location_fraction"]
         self._uncompiled_model.set_observation_residual_max_log_location_fraction(
             fraction
         )
-        self._active_residual_schedule_state = {
-            "enabled": phase is not None,
-            "phase_index": phase_index,
-            "phase_start_epoch": None if phase is None else phase.start_epoch,
-            "phase_end_epoch": None if phase is None else phase.end_epoch,
-            "effective_max_log_location_fraction": fraction,
-        }
-        if phase is not None:
-            epochs = f"{phase.start_epoch}-{phase.end_epoch - 1}"
-            if phase_index == len(schedule.schedule) - 1:
+        self._active_residual_schedule_state = state
+        if state["enabled"]:
+            epochs = f"{state['phase_start_epoch']}-{state['phase_end_epoch'] - 1}"
+            if state["phase_index"] == len(schedule.schedule) - 1:
                 epochs += " and onward"
             logger.info(
                 "Residual schedule phase %s (epochs %s): residual log-location "
                 "budget %.2f of mechanistic log location",
-                phase_index,
+                state["phase_index"],
                 epochs,
                 fraction,
             )
@@ -953,6 +927,13 @@ class EpiForecasterTrainer:
                 outputs, targets, batch
             )
         return outputs, targets, components
+
+    def _gradnorm_forward(
+        self, batch: EpiBatch
+    ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        """The unmasked forward that the GradNorm sidecar measures."""
+        outputs, _, components = self._forward_components(batch, mask_inputs=False)
+        return outputs, components
 
     def _training_step_impl(self, batch_data: EpiBatch) -> torch.Tensor:
         """Forward and backward only, so that ``torch.compile`` can compile it.
@@ -1061,13 +1042,13 @@ class EpiForecasterTrainer:
     def _sird_step_metrics(self, batch: EpiBatch) -> tuple[str, dict[str, float]]:
         """SIRHD supervision detail for a logged step, when the batch has targets."""
         if self.criterion.latent_total_weight <= 0 or all(
-            getattr(batch, key, None) is None
-            for key in (
-                "S_target",
-                "I_target",
-                "H_target",
-                "R_target",
-                "death_flow_target",
+            target is None
+            for target in (
+                batch.S_target,
+                batch.I_target,
+                batch.H_target,
+                batch.R_target,
+                batch.death_flow_target,
             )
         ):
             return "", {}
@@ -1091,42 +1072,6 @@ class EpiForecasterTrainer:
                 self.criterion.latent_total_weight * components[f"{component}_weighted"]
             )
         return f" | SIRHD: {raw:.4g} (w={weighted:.4g})", metrics
-
-    def _start_curriculum_epoch(self) -> None:
-        """Set the epoch's curriculum, with a learning-rate warmup on a new phase.
-
-        The halved learning rate after a phase transition limits gradient
-        bursts from a sudden change of sparsity or synthetic ratio.
-        """
-        if self.curriculum_sampler is None:
-            return
-        self.curriculum_sampler.set_curriculum(self.current_epoch)
-        if not self._detect_curriculum_transition():
-            return
-        # The current, possibly decayed, rate is the one to restore.
-        current_lr = self.optimizer.param_groups[0]["lr"]
-        self._lr_warmup_target_lr = current_lr
-        for group in self.optimizer.param_groups:
-            group["lr"] *= 0.5
-        self._lr_warmup_remaining = CURRICULUM_LR_WARMUP_STEPS
-        logger.info(
-            "Curriculum phase transition - LR warmup: %.2e -> %.2e "
-            "(will restore to %.2e)",
-            current_lr,
-            current_lr * 0.5,
-            current_lr,
-        )
-
-    def _end_lr_warmup_step(self) -> None:
-        if self._lr_warmup_remaining <= 0:
-            return
-        self._lr_warmup_remaining -= 1
-        if self._lr_warmup_remaining == 0:
-            for group in self.optimizer.param_groups:
-                group["lr"] = self._lr_warmup_target_lr
-            logger.info(
-                "LR warmup complete - restored to %.2e", self._lr_warmup_target_lr
-            )
 
     def _clip_gradients(self) -> tuple[torch.Tensor, dict[str, float]]:
         """Clip gradients; on logged steps also return the norm of each component."""
@@ -1155,8 +1100,9 @@ class EpiForecasterTrainer:
 
     def _handle_nonfinite_step(
         self,
-        what: Literal["loss", "gradient norm"],
+        what: str,
         *,
+        snapshot_gradients: bool,
         loss: torch.Tensor,
         batch_idx: int,
         log_data: dict[str, Any],
@@ -1190,7 +1136,7 @@ class EpiForecasterTrainer:
             batch_idx,
             self.nan_loss_counter,
         )
-        if what == "gradient norm" and self.gradient_debugger.enabled:
+        if snapshot_gradients and self.gradient_debugger.enabled:
             snapshot = self.gradient_debugger.capture_snapshot(
                 self.model,
                 loss=loss,
@@ -1214,7 +1160,14 @@ class EpiForecasterTrainer:
         # The residual budget is set once per epoch, before any batch. It is
         # independent of the data curriculum.
         self._apply_residual_schedule_for_epoch(self.current_epoch)
-        self._start_curriculum_epoch()
+        if self.curriculum_sampler is not None:
+            self.curriculum_sampler.set_curriculum(self.current_epoch)
+            self._lr_warmup.start_epoch(
+                self.optimizer,
+                curriculum_phase_index(
+                    self.curriculum_sampler.config.schedule, self.current_epoch
+                ),
+            )
 
         total_loss: torch.Tensor | float = 0.0
         counted_batches = 0
@@ -1293,7 +1246,7 @@ class EpiForecasterTrainer:
                 gradnorm_log_data: dict[str, torch.Tensor] = (
                     self.gradnorm.update(
                         self.global_step,
-                        lambda: self._forward_components(batch, mask_inputs=False)[::2],
+                        lambda: self._gradnorm_forward(batch),
                         self.model,
                     )
                     if self.gradnorm is not None
@@ -1321,6 +1274,7 @@ class EpiForecasterTrainer:
                     if nonfinite is not None:
                         if self._handle_nonfinite_step(
                             nonfinite,
+                            snapshot_gradients=nonfinite == "gradient norm",
                             loss=loss,
                             batch_idx=batch_idx,
                             grad_norm=grad_norm,
@@ -1342,7 +1296,7 @@ class EpiForecasterTrainer:
 
                 self.nan_loss_counter = 0
                 last_grad_norm = grad_norm
-                self._end_lr_warmup_step()
+                self._lr_warmup.step(self.optimizer)
                 if self.scheduler and training.scheduler_type == "cosine":
                     self.scheduler.step()
                 total_loss += loss.detach()
@@ -1510,14 +1464,14 @@ class EpiForecasterTrainer:
         if not any(node_groups.values()):
             logger.info("[plot] No nodes selected for %s forecast plotting", split)
             return
-        assert self.experiment_dir is not None
+        run_dir = self._require_run_dir()
         generate_forecast_plots(
             model=self.model,
             loader=loader,
             node_groups=node_groups,
             window="last",
-            output_path=self.experiment_dir / f"{split}_forecasts_joint.png",
-            log_dir=self.experiment_dir,
+            output_path=run_dir / f"{split}_forecasts_joint.png",
+            log_dir=run_dir,
             wandb_prefix=f"forecasts_{split}",
         )
 
@@ -1557,9 +1511,9 @@ class EpiForecasterTrainer:
         split = split_name.lower()
         granular_path = None
         if output.write_granular_eval and write_granular is not False:
-            assert self.experiment_dir is not None
-            granular_path = self.experiment_dir / output.resolve_granular_eval_filename(
-                split=split_name
+            granular_path = (
+                self._require_run_dir()
+                / output.resolve_granular_eval_filename(split=split_name)
             )
         eval_loss, eval_metrics, node_mae = evaluate_loader(
             model=self.model,
@@ -1621,9 +1575,8 @@ class EpiForecasterTrainer:
         return result
 
     def _write_aggregate_csvs(self, split: str, metrics: dict[str, Any]) -> None:
-        assert self.experiment_dir is not None
         artifacts = write_main_model_aggregate_csvs(
-            run_dir=self.experiment_dir,
+            run_dir=self._require_run_dir(),
             split=split,
             eval_metrics=metrics,
             model_name="epiforecaster",

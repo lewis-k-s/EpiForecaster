@@ -316,6 +316,34 @@ def test_run_reports_selection_score_to_optuna(tmp_path) -> None:
     assert not (run_dir / "test_summary.json").exists()
 
 
+def test_persistent_nonfinite_loss_halts_training(tmp_path, monkeypatch) -> None:
+    from evaluation.losses import JointInferenceLoss
+
+    original = JointInferenceLoss.forward
+
+    def nonfinite(self, *args, **kwargs):
+        return original(self, *args, **kwargs) * float("nan")
+
+    monkeypatch.setattr(JointInferenceLoss, "forward", nonfinite)
+    config = _tiny_training_config(tmp_path)
+    config.training.nan_loss_patience = 2
+    config.training.progress_log_frequency = 1
+    trainer = EpiForecasterTrainer(config, model_id="model")
+
+    trainer.run()
+
+    run_dir = tmp_path / "training/selection/model"
+    manifest = json.loads((run_dir / "training_dynamics_manifest.json").read_text())
+    assert manifest["status"] == "nonfinite_halt"
+    rows = [
+        json.loads(line)
+        for line in (run_dir / "training_dynamics.jsonl").read_text().splitlines()
+    ]
+    assert [row["step"] for row in rows] == [0, 1]
+    assert trainer.progress.history["val_loss"] == []
+    assert not (run_dir / "checkpoints/final_model.pt").exists()
+
+
 def test_run_raises_trial_pruned_and_finalizes_dynamics(tmp_path) -> None:
     optuna = pytest.importorskip("optuna")
 

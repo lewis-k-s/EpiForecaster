@@ -7,6 +7,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from models.configs import JointLossConfig
+
 
 class GradNormController(nn.Module):
     """GradNorm controller for observation losses (ww/hosp/cases/deaths).
@@ -315,7 +317,7 @@ class GradNormWeighting:
     the controller asks for; it calls ``forward`` only on those steps.
     """
 
-    def __init__(self, joint_config: Any, device: torch.device) -> None:
+    def __init__(self, joint_config: JointLossConfig, device: torch.device) -> None:
         self.device = device
         self.probe = joint_config.gradnorm_probe
         self.controller = GradNormController(

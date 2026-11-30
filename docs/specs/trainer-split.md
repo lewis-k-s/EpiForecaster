@@ -13,7 +13,7 @@ The user reads the answers during PR review and marks each one **agree** or
 ## Problem
 
 `training/epiforecaster_trainer.py` has 3,489 lines. One class,
-`EpiForecasterTrainer`, holds 75 methods:
+`EpiForecasterTrainer`, holds 66 methods:
 
 - `__init__` has 510 lines, `_run_training` 335 and `_train_epoch` 500.
 - The trainer's interface is small and good:
@@ -66,8 +66,7 @@ use directly. The golden trace proves that behaviour does not change.
 ## Grill questions and Claude's answers
 
 1. **Q: Does the trainer's interface change?**
-   A: No. The CLI, `hpsearch_worker`, `ablation_worker` and
-   `analyze_dataloader` keep `EpiForecasterTrainer(config, trial=,
+   A: No. The CLI, `hpsearch_worker` and `ablation_worker` keep `EpiForecasterTrainer(config, trial=,
    pruning_start_epoch=, model_id=)`, `.run()`, `.model_id`, `.config`,
    `.experiment_dir` and the keys of the `run()` result. `test_epoch()` and
    `cleanup_dataloaders()` stay public.
@@ -99,7 +98,7 @@ use directly. The golden trace proves that behaviour does not change.
    - `record_epoch(...)`;
    - `check_resumed_metric(...)`;
    - `checkpoint_fields()` and `from_checkpoint(...)`;
-   - `summary()`.
+   - `results()` and `dynamics_summary()`.
 
    It is pure: no torch, no files. Today the tests stub six trainer
    methods to reach this logic. After the change they call it directly.
@@ -128,9 +127,10 @@ use directly. The golden trace proves that behaviour does not change.
    `GradNormController`. It owns:
    - the controller, its optimizer, the cached weights, the last active mask
      and the probe name;
-   - `update(step, compute)`, where `compute` is a callable that the module
-     calls only on an update step, so the extra forward runs only then;
-   - `status_line(log_data)`, `state_dicts()` and `load_state_dicts()`.
+   - `update(step, forward, model)`, where `forward` is a callable that the
+     module calls only on an update step, so the extra forward runs only
+     then;
+   - `status_line(log_data)`, `checkpoint_fields()` and `restore(checkpoint)`.
 
    The trainer holds `self.gradnorm: GradNormWeighting | None`. The cached
    weights for fixed weighting are not used, so they go away.
@@ -159,11 +159,11 @@ use directly. The golden trace proves that behaviour does not change.
 9. **Q: Does the startup report move? It only moves lines.**
    A: Yes, into `training/run_setup.py` as `startup_report(...) -> list[str]`,
    together with:
-   - `stage_datasets(config) -> dict[str, str]`, the original paths that
+   - `stage_datasets(config) -> dict[str, str | None]`, the original paths that
      were replaced (always a dict, so the `hasattr` checks go away);
    - `select_device`, `resolve_device_hint`, `resolve_model_id`;
-   - `compile_options(training, *, fullgraph)`, which removes one of two
-     copies.
+   - `compile_options(training)`, which removes one of two copies; each
+     call site sets `fullgraph`, because the model and the step differ.
 
    The report fails the deletion test on its own. It moves because
    `__init__` must read as setup steps, and a pure function can be tested
@@ -199,7 +199,9 @@ use directly. The golden trace proves that behaviour does not change.
 14. **Q: Is dead code removed?**
     A: Yes: the commented-out `_log_model_graph`, `_model_graph_logged`,
     `_prev_val_loss` and `_num_batches`, and the `getattr` fallbacks that
-    exist only for `__new__` tests.
+    exist only for `__new__` tests. Two `getattr` calls stay in
+    `cleanup_dataloaders`, because `__del__` can run after a partial
+    `__init__`.
 
 15. **Q: Is there a new domain term?**
     A: Yes. **Resume**: continuing a training from one of its own
@@ -224,6 +226,21 @@ use directly. The golden trace proves that behaviour does not change.
   need no trainer.
 - `close_loader(name, loader)` takes one loader; the trainer loops over its
   three loaders, because it must also drop each reference.
+- Review follow-up for Q13: the curriculum learning-rate warmup and the
+  residual schedule state moved into `training/schedulers.py`
+  (`TransitionWarmup`, `residual_schedule_state`), so that tests reach them
+  without a trainer. A small real training with a forced non-finite loss
+  tests the non-finite halt. The global step in block-build records has no
+  test.
+- Review follow-up for standards: `startup_report` reads the head config by
+  attribute, not by `getattr`; `GradNormWeighting` takes `JointLossConfig`;
+  the run-directory checks raise `RuntimeError` as before, not `assert`.
+- Kept: the legacy `best_val_loss` and `val_mae` reading on resume and the
+  `best_val_loss` checkpoint key. Old checkpoints and the callers read them;
+  a cutover of the checkpoint format is its own change.
+- `scripts/analysis/analyze_dataloader.py` uses
+  `EpiForecasterTrainer._collate_fn`, which did not exist before this change
+  either. That script was already broken; this change does not fix it.
 - One intended change: a dynamics row for a non-finite step that the guard
   does not check (between guard steps) records a clip factor of NaN. Before,
   it recorded `min(1, threshold / norm)`, which gives 1.0 for NaN and 0.0
@@ -232,8 +249,8 @@ use directly. The golden trace proves that behaviour does not change.
   so the guard cannot keep a non-finite gradient out of the optimizer state,
   although its log says "skipping optimizer step". The fix changes training
   behaviour, so it belongs in its own change.
-- Result: the trainer has 1,732 lines (was 3,489). Production lines go down
-  by 588 net. The 1,600-line target is not met: `__init__` (240 lines) and
+- Result: the trainer has 1,685 lines (was 3,489). Production lines go down
+  by 534 net. The 1,600-line target is not met: `__init__` (240 lines) and
   `_train_epoch` (215) stay, because their order is behaviour. Candidate 2
   in the architecture doc (one evaluation entry point) removes most of
   `_evaluate_split`.
@@ -246,4 +263,5 @@ use directly. The golden trace proves that behaviour does not change.
   pass. The training integration tests pass.
 - No test builds `EpiForecasterTrainer` with `__new__`.
 - `training/epiforecaster_trainer.py` is below 1,600 lines, and production
-  lines in total go down.
+  lines in total go down. **Not met for the trainer: 1,685 lines** (see the
+  implementation notes). Production lines go down by 534.

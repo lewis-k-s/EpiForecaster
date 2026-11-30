@@ -64,6 +64,9 @@ the codebase-design skill.
 Modules that only moved code (they fail the deletion test, but are pure and
 tested without a trainer):
 
+- `training/schedulers.py`: `TransitionWarmup`, `curriculum_phase_index` and
+  `residual_schedule_state`, the per-epoch schedules beside the learning-rate
+  schedulers;
 - `training/run_setup.py`: staging, device, model ID, compile options, latent
   scale fit and the startup report;
 - `training/run_artifacts.py`: the setup files of the run directory.
@@ -76,7 +79,7 @@ when a change is intended.
 
 | # | Candidate | Strength | Est. net lines | Risk |
 |---|---|---|---|---|
-| 1 | ~~Trainer split~~: done, the trainer has 1,732 lines (was 3,489), −588 production lines, golden identical | Done | −588 | none |
+| 1 | ~~Trainer split~~: done, the trainer has 1,685 lines (was 3,489), −534 production lines, golden identical | Done | −534 | none |
 | 2 | One evaluation entry point from config: `evaluate_split(config, model, loader, *, split, checkpoint, out_dir)` and `build_criterion(config, latent_scales)`. The trainer, `eval_checkpoint`, the CLI, `epiforecaster_eval` and `baseline_eval` each build the granular metadata, the region sets and the criterion in their own code | Strong | −80 | low |
 | 3 | `models/observation_heads.py`: delete the unused loss classes (lines 1721-1996, only re-exported) | Strong | −275 | none |
 | 4 | `observation_heads.py`: one kernel module for `DelayKernel` and `SheddingConvolution`, and one shared head core for the clinical and wastewater heads | Strong | −380 | medium (checkpoint keys) |
@@ -101,7 +104,9 @@ Constants with more than one source: the Gamma bounds (`configs.py` and
   skips the step. The guard runs only every `progress_log_frequency` steps.
 - A dynamics row of a non-finite step that the guard does not check records a
   clip factor of NaN. Before the split it recorded 1.0 or 0.0.
-- No test builds the trainer with `__new__`. No test covers the curriculum
-  learning-rate warmup or the global step in block-build records: the golden
-  trace has no curriculum case, and the earlier tests of these used
-  `__new__`.
+- No test builds the trainer with `__new__`. The curriculum learning-rate
+  warmup (`TransitionWarmup`) and the residual schedule state
+  (`residual_schedule_state`) are now functions in `training/schedulers.py`
+  with their own tests. A small real training with a forced non-finite loss
+  tests the non-finite halt. No test covers the global step in block-build
+  records, because the golden trace has no curriculum case.
