@@ -12,7 +12,7 @@ Usage:
     python scripts/analysis/analyze_synthetic_sparsity.py [--path PATH]
 
 Args:
-    path: Path to raw synthetic Zarr store (default: data/files/epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100.zarr.zip)
+    path: Path to raw synthetic Zarr store (default: data/files/epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400.zarr.zip)
 """
 
 import argparse
@@ -25,7 +25,7 @@ from data.preprocess.zarr_layout import is_zarr_zip, open_zarr_zip
 
 
 def analyze_synthetic_sparsity(
-    zarr_path: str = "data/files/epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100.zarr.zip",
+    zarr_path: str = "data/files/epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400.zarr.zip",
 ) -> dict[str, pd.DataFrame]:
     """Analyze sparsity in synthetic data.
 
@@ -284,7 +284,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--path",
         type=str,
-        default="data/files/epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100.zarr.zip",
+        default="data/files/epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400.zarr.zip",
         help="Path to raw_synthetic_observations.zarr",
     )
     args = parser.parse_args()

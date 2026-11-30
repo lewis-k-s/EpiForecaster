@@ -109,7 +109,7 @@ def test_production_training_config_defaults_to_censored_wis() -> None:
 @pytest.mark.epiforecaster
 def test_synthetic_pretraining_config_defaults_to_normal_nll() -> None:
     cfg = EpiForecasterConfig.load(
-        "configs/production_only/train_epifor_mn5_synth_pretrain_reactive_n100.yaml"
+        "configs/production_only/train_epifor_mn5_synth_pretrain_reactive_n400.yaml"
     )
 
     assert cfg.training.loss.joint.observation_loss == "nll"

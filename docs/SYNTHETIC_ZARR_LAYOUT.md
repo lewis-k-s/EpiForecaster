@@ -78,8 +78,8 @@ Notes on the layout:
   overhead makes them larger than the raw data.
 - **BitRound:** apply it explicitly in the preprocessing code, before the
   write, and record the mantissa bits in the variable attributes. Any Zarr
-  reader can read the result. The default is no rounding; the a97c812 config
-  rounds mobility to 10 bits.
+  reader can read the result. The default is no rounding; the a97c812 and
+  5a2262d corpora were built with mobility rounded to 10 bits.
 - **Data type:** keep float32 for continuous values.
   - Do not store float16, because positive synthetic flows go down to 5.7e-20
     and float16 makes them zero.

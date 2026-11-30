@@ -1,8 +1,8 @@
 # Synthetic-pretraining MN5 workflow for the 440-run closed-loop reactive
 # 5a2262d corpus. Per-run paths and provenance fields are injected by
 # scripts/workflow/mn5_workflow.sh. The processed pointer was published by run
-# preprocess-5a2262d-reactive-n400-20261106e of
-# mn5_preprocess_sirhd_v1_5a2262d_reactive_n400.yaml.
+# preprocess-5a2262d-reactive-n400-20261106e (its config is in that run root
+# and at tag archive/study-prereqs-n100-corpus).
 #
 # Measured in run synth-pretrain-5a2262d-n400-20261106b (job 48641327, 2
 # epochs): staging plus the light build of 440 runs (299 s) took 11 min, an

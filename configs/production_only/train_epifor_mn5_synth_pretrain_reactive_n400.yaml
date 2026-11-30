@@ -8,8 +8,9 @@ env: "mn5"
 # checkpoint from this run.
 #
 # Every setting except the dataset, the experiment name and the epoch count
-# matches train_epifor_mn5_synth_pretrain_reactive_n100.yaml; its header records
-# the sizing of the block pipeline and the choice of the asinh latent scale. The
+# matched the n100 pretrain config (tag archive/study-prereqs-n100-corpus); its
+# header records the sizing of the block pipeline and the choice of the asinh
+# latent scale. The
 # n400 corpus has the same dates and regions as n100 and 2.2x the runs, but each
 # run yields about half as many eligible training windows (12,893 against
 # 26,546), so one epoch is 177,063 batches of 32 (n100: 165,825), about 35 min

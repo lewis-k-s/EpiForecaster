@@ -877,7 +877,7 @@ def test_workflow_contract_rejects_invalid_training_resume(
 ) -> None:
     config = yaml.safe_load(
         (
-            REPO_ROOT / "workflow/config/mn5_synth_pretrain_reactive_n100.yaml"
+            REPO_ROOT / "workflow/config/mn5_synth_pretrain_reactive_n400.yaml"
         ).read_text()
     )
     config["training"].update(training_update)
@@ -889,7 +889,7 @@ def test_workflow_contract_rejects_invalid_training_resume(
 def test_workflow_contract_accepts_training_resume_pair() -> None:
     config = yaml.safe_load(
         (
-            REPO_ROOT / "workflow/config/mn5_synth_pretrain_reactive_n100.yaml"
+            REPO_ROOT / "workflow/config/mn5_synth_pretrain_reactive_n400.yaml"
         ).read_text()
     )
     config["training"]["resume_checkpoint"] = "/gpfs/run/checkpoint_epoch_0002.pt"
@@ -1932,7 +1932,7 @@ def test_preprocessing_publication_launches_a_host_slurm_step(tmp_path: Path) ->
     run_root = tmp_path / "run"
     config = _workflow_mode_config("preprocess", run_root)
     template = run_config.load_template(
-        REPO_ROOT / "workflow/config/mn5_preprocess_sirhd_v1_a97c812_reactive_n100.yaml"
+        REPO_ROOT / "workflow/config/mn5_preprocess_real.yaml"
     )
     config["workflow"].update(template["workflow"])
     config["dvc"].update(template["dvc"])
@@ -1951,7 +1951,7 @@ def test_preprocessing_publication_launches_a_host_slurm_step(tmp_path: Path) ->
     ]
     assert len(publication_commands) == 1
     assert publication_commands[0].startswith("Shell command: srun ")
-    assert "--cpus-per-task=64" in publication_commands[0]
+    assert "--cpus-per-task=48" in publication_commands[0]
     assert "--gpus-per-task" not in publication_commands[0]
 
 

@@ -185,22 +185,18 @@ preprocess:      stage_data -> preprocess_dataset -> publish_preprocessed
 ```
 
 Synthetic pretraining uses the same `train` entity through
-`workflow/config/mn5_synth_pretrain_reactive_n100.yaml` and, for the n400
-corpus, `workflow/config/mn5_synth_pretrain_reactive_n400.yaml`. Its processed
-Zarr is materialized for training, while the raw synthetic Zarr is a
-provenance-only DVC target. The raw corpus DVC pointer is the corpus identity.
+`workflow/config/mn5_synth_pretrain_reactive_n400.yaml`. Its processed Zarr is
+materialized for training, while the raw synthetic Zarr is a provenance-only
+DVC target. The raw corpus DVC pointer is the corpus identity.
 
-The a97c812 corpus uses
-`workflow/config/mn5_preprocess_sirhd_v1_a97c812_reactive_n100.yaml`. The immutable
-run owns the processed dataset, QA record, generated DVC pointer, and publication
-receipt. Promote the pointer to the source repository only after these records
-pass review.
-
-The 5a2262d n400 corpus uses
-`workflow/config/mn5_preprocess_sirhd_v1_5a2262d_reactive_n400.yaml` on one
-`gp_debug` GPP node (120 minutes, 64 CPUs). Its raw object is 239 GB, so hard-link
-it from the EpiSim.jl DVC store on GPFS into both the `storage` and `cache`
-directories of the EpiForecaster DVC root, as for the a97c812 corpus.
+A synthetic corpus is preprocessed once. The immutable run owns the processed
+dataset, QA record, generated DVC pointer, and publication receipt. Promote the
+pointer to the source repository only after these records pass review. The
+5a2262d n400 corpus was built on one `gp_debug` GPP node (120 minutes, 64 CPUs)
+by run `preprocess-5a2262d-reactive-n400-20261106e`; its preprocessing config is
+in that run root and at tag `archive/study-prereqs-n100-corpus`. Its raw object
+is 239 GB, so it was hard-linked from the EpiSim.jl DVC store on GPFS into both
+the `storage` and `cache` directories of the EpiForecaster DVC root.
 
 The real dataset `real_with_id_v2` is rebuilt with
 `workflow/config/mn5_preprocess_real.yaml` on one `gp_debug` GPP node (90 minutes,
@@ -481,9 +477,9 @@ bash scripts/workflow/mn5_workflow.sh prepare <ablation-run-id> \
 bash scripts/workflow/mn5_workflow.sh prepare <crossval-run-id> \
   --config workflow/config/mn5_crossval.yaml
 bash scripts/workflow/mn5_workflow.sh prepare <pretrain-run-id> \
-  --config workflow/config/mn5_synth_pretrain_reactive_n100.yaml
+  --config workflow/config/mn5_synth_pretrain_reactive_n400.yaml
 bash scripts/workflow/mn5_workflow.sh prepare <preprocess-run-id> \
-  --config workflow/config/mn5_preprocess_sirhd_v1_a97c812_reactive_n100.yaml
+  --config workflow/config/mn5_preprocess_real.yaml
 ```
 
 For evaluation without training, copy `workflow/config/mn5_evaluate.yaml`, set

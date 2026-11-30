@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import zipfile
 
 import numpy as np
@@ -304,14 +303,3 @@ def test_preprocessing_config_rejects_invalid_bitround_bits(tmp_path, bits):
         make_preprocessing_config(
             tmp_path, options={"bitround_keepbits": {"mobility": bits}}
         )
-
-
-def test_a97c812_preprocess_config_rounds_mobility_to_float16_precision():
-    from data.preprocess.config import PreprocessingConfig
-
-    loaded = PreprocessingConfig._load_config_dict(
-        Path(__file__).resolve().parents[1]
-        / "configs/production_only/preprocess_mn5_synth_sirhd_v1_a97c812_reactive_n100.yaml",
-        seen_paths=set(),
-    )
-    assert loaded["bitround_keepbits"] == {"mobility": 10}
