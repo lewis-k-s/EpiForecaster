@@ -26,19 +26,8 @@ if WORKFLOW_KIND == "hpo":
         log:
             str(RUN_ROOT / "logs/optuna-workers.log")
         params:
-            command=launch_parallel_workers_command(
-                hpo_worker_arguments(config),
-                run_root=RUN_ROOT,
-                source_root=SOURCE_ROOT,
-                sif=SIF,
-                workers=STUDY_WORKERS,
-                cpus_per_task=CPUS_PER_TASK,
-                worker_group="hpo",
-                mps_clients_per_gpu=int(
-                    config.get("resources", {})
-                    .get("allocation", {})
-                    .get("mps_clients_per_gpu", 1)
-                ),
+            command=STEPS.worker_launch(
+                hpo_worker_arguments(config), workers=STUDY_WORKERS, worker_group="hpo"
             )
         shell:
             "{params.command} > {log:q} 2>&1 && touch {output.complete:q}"
@@ -58,27 +47,7 @@ if WORKFLOW_KIND == "hpo":
         log:
             str(RUN_ROOT / "logs/select_best_trial.log")
         params:
-            command=container_command(
-                [
-                    "python",
-                    "-m",
-                    "scripts.workflow.run_support",
-                    "select-best",
-                    "--config",
-                    CONTAINER_CONFIG,
-                    "--run-root",
-                    CONTAINER_RUN,
-                    "--journal",
-                    CONTAINER_JOURNAL,
-                ],
-                run_root=RUN_ROOT,
-                source_root=SOURCE_ROOT,
-                sif=SIF,
-                dvc_remote=DVC_REMOTE,
-                dvc_cache=DVC_CACHE,
-                cpus=CPUS_PER_TASK,
-                host_step=True,
-            )
+            command=STEPS.cpu_step("select-best", "--journal", CONTAINER_JOURNAL)
         shell:
             "{params.command} > {log:q} 2>&1"
 
@@ -97,19 +66,10 @@ elif WORKFLOW_KIND == "ablation":
         log:
             str(RUN_ROOT / "logs/ablation-workers.log")
         params:
-            command=launch_parallel_workers_command(
+            command=STEPS.worker_launch(
                 ablation_worker_arguments(config),
-                run_root=RUN_ROOT,
-                source_root=SOURCE_ROOT,
-                sif=SIF,
                 workers=STUDY_WORKERS,
-                cpus_per_task=CPUS_PER_TASK,
                 worker_group="ablation",
-                mps_clients_per_gpu=int(
-                    config.get("resources", {})
-                    .get("allocation", {})
-                    .get("mps_clients_per_gpu", 1)
-                ),
             )
         shell:
             "{params.command} > {log:q} 2>&1 && touch {output.complete:q}"
@@ -128,32 +88,16 @@ elif WORKFLOW_KIND == "ablation":
         log:
             str(RUN_ROOT / "logs/finalize_ablation.log")
         params:
-            command=container_command(
-                [
-                    "python",
-                    "-m",
-                    "scripts.workflow.run_support",
-                    "finalize-ablation",
-                    "--config",
-                    CONTAINER_CONFIG,
-                    "--run-root",
-                    CONTAINER_RUN,
-                    "--journal",
-                    CONTAINER_JOURNAL,
-                ],
-                run_root=RUN_ROOT,
-                source_root=SOURCE_ROOT,
-                sif=SIF,
-                dvc_remote=DVC_REMOTE,
-                dvc_cache=DVC_CACHE,
-                cpus=CPUS_PER_TASK,
-                input_paths=(
-                    [str(config["ablation"]["reuse_evidence_dir"])]
-                    if config["ablation"].get("reuse_evidence_dir") is not None
-                    else []
-                ),
-                host_step=True,
+            command=STEPS.cpu_step(
+                "finalize-ablation",
+                "--journal",
+                CONTAINER_JOURNAL,
                 stage_data=True,
+                input_paths=(
+                    (str(config["ablation"]["reuse_evidence_dir"]),)
+                    if config["ablation"].get("reuse_evidence_dir") is not None
+                    else ()
+                ),
             )
         shell:
             "{params.command} > {log:q} 2>&1"
@@ -185,13 +129,9 @@ elif WORKFLOW_KIND == "ablation_suite":
         log:
             str(RUN_ROOT / "logs/ablation-suite-{study}-workers.log")
         params:
-            command=lambda wildcards: launch_parallel_workers_command(
+            command=lambda wildcards: STEPS.worker_launch(
                 suite_worker_arguments(wildcards.study),
-                run_root=RUN_ROOT,
-                source_root=SOURCE_ROOT,
-                sif=SIF,
                 workers=4,
-                cpus_per_task=CPUS_PER_TASK,
                 worker_group=f"ablation_{wildcards.study}",
             )
         shell:
@@ -212,21 +152,12 @@ elif WORKFLOW_KIND == "ablation_suite":
         log:
             str(RUN_ROOT / "logs/ablation-suite-{study}-finalize.log")
         params:
-            command=lambda wildcards: container_command(
-                [
-                    "python", "-m", "scripts.workflow.run_support", "finalize-ablation",
-                    "--config", CONTAINER_CONFIG,
-                    "--run-root", CONTAINER_RUN,
-                    "--journal", CONTAINER_RUN / "optuna" / f"{wildcards.study}.journal",
-                    "--study-name", wildcards.study,
-                ],
-                run_root=RUN_ROOT,
-                source_root=SOURCE_ROOT,
-                sif=SIF,
-                dvc_remote=DVC_REMOTE,
-                dvc_cache=DVC_CACHE,
-                cpus=CPUS_PER_TASK,
-                host_step=True,
+            command=lambda wildcards: STEPS.cpu_step(
+                "finalize-ablation",
+                "--journal",
+                CONTAINER_RUN / "optuna" / f"{wildcards.study}.journal",
+                "--study-name",
+                wildcards.study,
                 stage_data=True,
             )
         shell:
@@ -325,24 +256,6 @@ elif WORKFLOW_KIND == "crossval":
         log:
             str(RUN_ROOT / "logs/finalize_crossval.log")
         params:
-            command=container_command(
-                [
-                    "python",
-                    "-m",
-                    "scripts.workflow.run_support",
-                    "finalize-crossval",
-                    "--config",
-                    CONTAINER_CONFIG,
-                    "--run-root",
-                    CONTAINER_RUN,
-                ],
-                run_root=RUN_ROOT,
-                source_root=SOURCE_ROOT,
-                sif=SIF,
-                dvc_remote=DVC_REMOTE,
-                dvc_cache=DVC_CACHE,
-                cpus=CPUS_PER_TASK,
-                host_step=True,
-            )
+            command=STEPS.cpu_step("finalize-crossval")
         shell:
             "{params.command} > {log:q} 2>&1"

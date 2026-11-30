@@ -32,7 +32,7 @@ from scripts.hpo.trial_artifacts import (
 )
 from scripts.workflow import dvc_workspace, pinned_inputs, run_config, run_support
 from tests.dvc_test_helpers import publish_pointer, remote_object
-from workflow.common import container_command, slurm_step
+from workflow.steps import StepBuilder
 from training.training_dynamics import (
     TrainingDynamicsWriter,
     load_training_dynamics_identity,
@@ -3135,14 +3135,18 @@ def test_container_coordinator_preserves_capacity_and_completion(
     assert (attempt_root / "coordinator.step_id").read_text() == "7\n"
 
 
-def test_slurm_step_disables_cpu_binding_for_existing_allocations(
+def test_step_builder_disables_cpu_binding_for_existing_allocations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    config = _workflow_config(Path("/runs/test-run"), Path("/source"))
+    allocation = run_config.validate_mn5_allocation(config)
     monkeypatch.delenv("EPIFORECASTER_EXECUTION_MODE", raising=False)
-    batch_step = slurm_step("echo batch", 20)
+    batch_step = StepBuilder.for_run(config, allocation).cpu_step("finalize-crossval")
 
     monkeypatch.setenv("EPIFORECASTER_EXECUTION_MODE", "existing-allocation")
-    interactive_step = slurm_step("echo interactive", 20)
+    interactive_step = StepBuilder.for_run(config, allocation).cpu_step(
+        "finalize-crossval"
+    )
 
     assert "--cpu-bind=none" not in batch_step
     assert "--cpu-bind=none" in interactive_step
@@ -3222,28 +3226,27 @@ def test_run_scoped_dvc_push_uses_parent_workspace_bind(tmp_path: Path) -> None:
     remote.mkdir()
     cache.mkdir()
 
-    command = container_command(
-        ["python", "-m", "scripts.workflow.run_support", "retain-training-evidence"],
+    steps = StepBuilder(
         run_root=run_root,
         source_root=source_root,
         sif=str(tmp_path / "runtime.sif"),
         dvc_remote=str(remote),
         dvc_cache=str(cache),
-        dvc_mode="push",
+        cpus_per_task=20,
+        mps_clients_per_gpu=1,
+        execution_mode=None,
+    )
+
+    command = steps.dvc_step(
+        "retain-training-evidence",
+        mode="push",
         promotion_root=str(run_root / "evidence"),
     )
 
     assert "--promotion-root" not in shlex.split(command)
 
-    global_promotion_command = container_command(
-        ["python", "-m", "scripts.workflow.run_support", "promote"],
-        run_root=run_root,
-        source_root=source_root,
-        sif=str(tmp_path / "runtime.sif"),
-        dvc_remote=str(remote),
-        dvc_cache=str(cache),
-        dvc_mode="push",
-        promotion_root=str(tmp_path / "promoted"),
+    global_promotion_command = steps.dvc_step(
+        "promote", mode="push", promotion_root=str(tmp_path / "promoted")
     )
 
     global_parts = shlex.split(global_promotion_command)

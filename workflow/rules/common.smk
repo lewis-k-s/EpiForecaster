@@ -50,27 +50,8 @@ rule stage_data:
     log:
         str(RUN_ROOT / "logs/stage_data.log")
     params:
-        command=container_command(
-            [
-                "python",
-                "-m",
-                "scripts.workflow.run_support",
-                "stage-data",
-                "--config",
-                CONTAINER_CONFIG,
-                "--source-root",
-                CONTAINER_SOURCE,
-                "--run-root",
-                CONTAINER_RUN,
-            ],
-            run_root=RUN_ROOT,
-            source_root=SOURCE_ROOT,
-            sif=SIF,
-            dvc_remote=DVC_REMOTE,
-            dvc_cache=DVC_CACHE,
-            dvc_mode="pull",
-            cpus=1,
-            host_step=True,
+        command=STEPS.dvc_step(
+            "stage-data", mode="pull", source_root=True, cpus=1
         )
     shell:
         "{params.command} > {log:q} 2>&1"

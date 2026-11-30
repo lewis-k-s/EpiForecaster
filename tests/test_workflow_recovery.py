@@ -93,11 +93,12 @@ DATA_MANIFEST = RUN_ROOT / "data.json"
 DEPENDENCY_CONTRACTS = {{{kind!r}: RUN_ROOT / "dependencies.json"}}
 STUDY_WORKERS = 1
 CPUS_PER_TASK = 20
-SIF = "unused"
 config = {{}}
 def hpo_worker_arguments(config): return []
 def ablation_worker_arguments(config): return []
-def launch_parallel_workers_command(*args, **kwargs): return {("bash " + shlex.quote(str(launcher)))!r}
+class _Steps:
+    def worker_launch(self, *args, **kwargs): return {("bash " + shlex.quote(str(launcher)))!r}
+STEPS = _Steps()
 """
     snakefile = tmp_path / "Snakefile"
     snakefile.write_text(prelude + initializer + worker)
@@ -582,10 +583,9 @@ PREPROCESSING_EFFECTIVE_CONFIG = RUN_ROOT / "config.yaml"
 PREPROCESSING_QA = RUN_ROOT / "qa.json"
 PREPROCESSING_DONE = RUN_ROOT / "done"
 CPUS_PER_TASK = 20
-CONTAINER_CONFIG = CONTAINER_SOURCE = CONTAINER_RUN = RUN_ROOT
-SIF = DVC_REMOTE = DVC_CACHE = "unused"
-def container_command(*args, **kwargs): return {command!r}
-def slurm_step(command, *args, **kwargs): return command
+class _Steps:
+    def cpu_step(self, *args, **kwargs): return {command!r}
+STEPS = _Steps()
 """
     snakefile = tmp_path / "Snakefile"
     snakefile.write_text(prelude + rules)

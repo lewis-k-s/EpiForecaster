@@ -16,17 +16,15 @@ from scripts.workflow.run_config import (
 )
 from scripts.workflow.pinned_inputs import EVALUATION, declared_inputs
 from workflow.common import (
-    CONTAINER_RUN,
-    CONTAINER_SOURCE,
-    ablation_worker_arguments,
-    container_command,
-    crossval_worker_arguments,
     dependency_sources,
-    hpo_worker_arguments,
-    launch_parallel_workers_command,
     read_source_inventory,
-    slurm_step,
     source_fingerprint,
+)
+from workflow.steps import (
+    CONTAINER_RUN,
+    StepBuilder,
+    ablation_worker_arguments,
+    hpo_worker_arguments,
 )
 
 
@@ -34,9 +32,6 @@ RUN_ROOT = Path(config["run"]["root"])
 SOURCE_ROOT = Path(config["run"]["source_root"])
 WORKFLOW_KIND = workflow_kind(config)
 WORKFLOW_TARGET = workflow_target(config)
-SIF = str(config["container"]["sif"])
-DVC_REMOTE = str(config["dvc"]["remote"])
-DVC_CACHE = str(config["dvc"]["cache"])
 TRAINING_EVIDENCE_RETENTION = str(
     config.get("provenance", {}).get("training_evidence_retention", "run")
 )
@@ -47,9 +42,9 @@ if TRAINING_EVIDENCE_RETENTION not in {"run", "dvc"}:
 ALLOCATION = validate_mn5_allocation(config)
 TASKS = int(ALLOCATION["tasks"])
 CPUS_PER_TASK = int(ALLOCATION["cpus_per_task"])
+STEPS = StepBuilder.for_run(config, ALLOCATION)
 
 CONFIG_PATH = RUN_ROOT / "config.yaml"
-CONTAINER_CONFIG = CONTAINER_RUN / "config.yaml"
 SOURCE_FILE_LIST = RUN_ROOT / ".state/source-files.bin"
 DISPATCH_REQUEST = RUN_ROOT / ".state/dispatch.tsv"
 PUBLISHED = RUN_ROOT / ".state/published.done"
@@ -147,7 +142,6 @@ if WORKFLOW_KIND == "train":
     EVALUATION_CONTAINER_CHECKPOINT = (
         CONTAINER_RUN / EVALUATION_CHECKPOINT.relative_to(RUN_ROOT)
     )
-    EVALUATION_INPUT_PATHS = ()
     DEFAULT_TERMINAL = (
         TRAINING_EVIDENCE_TERMINAL
         if WORKFLOW_TARGET == "train"
@@ -159,7 +153,6 @@ elif WORKFLOW_KIND == "evaluate":
     EVALUATION_CONTAINER_CHECKPOINT = (
         CONTAINER_RUN / EVALUATION_CHECKPOINT.relative_to(RUN_ROOT)
     )
-    EVALUATION_INPUT_PATHS = ()
     DEFAULT_TERMINAL = EVALUATION_MANIFEST
 elif WORKFLOW_KIND == "hpo":
     optuna_config = config["optuna"]
@@ -178,7 +171,6 @@ elif WORKFLOW_KIND == "hpo":
     EVALUATION_CHECKPOINT = BEST_MODEL
     EVALUATION_PREREQUISITES = [str(SELECTION)]
     EVALUATION_CONTAINER_CHECKPOINT = CONTAINER_RUN / BEST_MODEL.relative_to(RUN_ROOT)
-    EVALUATION_INPUT_PATHS = ()
     DEFAULT_TERMINAL = CHECKPOINTS_CLEANED
 elif WORKFLOW_KIND == "ablation":
     ablation_config = config["ablation"]
@@ -272,24 +264,13 @@ elif WORKFLOW_KIND == "preprocess":
 
 
 def crossval_fold_command(stage, fold):
-    arguments = [
-        str(value).replace("{worker_id}", fold)
-        for value in crossval_worker_arguments(stage)
-    ]
-    return slurm_step(
-        container_command(
-            arguments,
-            run_root=RUN_ROOT,
-            source_root=SOURCE_ROOT,
-            sif=SIF,
-            dvc_remote=DVC_REMOTE,
-            dvc_cache=DVC_CACHE,
-            stage_data=True,
-            nv=True,
-            cpus=CPUS_PER_TASK,
-        ),
-        CPUS_PER_TASK,
-    )
+    if stage == "training":
+        return STEPS.gpu_step(
+            "crossval-train-fold", "--fold", fold, source_root=True
+        )
+    if stage == "evaluation":
+        return STEPS.gpu_step("crossval-evaluate-fold", "--fold", fold)
+    raise ValueError(f"Unknown cross-validation fold stage: {stage}")
 
 
 def dependency_command(stage):
