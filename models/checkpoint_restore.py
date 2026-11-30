@@ -37,6 +37,18 @@ _MOBILITY_INPUT_WEIGHT_KEYS = (
     "mobility_gnn.layers.0.lin.weight",
     "mobility_gnn.skips.0.weight",
 )
+# Keys that saved checkpoint configs hold but the current schema does not.
+# The checkpoint read drops them with a warning. Found in the local run
+# outputs: the first two are removed graph options; the last two moved or
+# were removed from the joint loss.
+OBSOLETE_CHECKPOINT_CONFIG_KEYS = frozenset(
+    {
+        "model.gnn_neighbor_weight",
+        "model.gnn_receptive_hops",
+        "training.loss.joint.distribution_scale_floor",
+        "training.loss.joint.w_sird_supervision",
+    }
+)
 _DISTRIBUTION_PARAMETER_MARKERS = (
     ".log_distribution_scale",
     ".distribution_scale_proj.",
@@ -61,18 +73,27 @@ class Checkpoint:
     path: Path
     payload: dict[str, Any]
 
-    def config(self) -> EpiForecasterConfig:
-        """Parse the saved config through the current config schema."""
+    def config(self, overrides: list[str] | None = None) -> EpiForecasterConfig:
+        """Decode the saved config through the current config schema.
+
+        ``overrides`` are dotted-key config overrides. The decode drops only
+        the keys in ``OBSOLETE_CHECKPOINT_CONFIG_KEYS``; other unknown keys
+        are errors.
+        """
         raw = self.payload["config"]
-        if isinstance(raw, dict):
-            return EpiForecasterConfig.from_dict(raw)
         if isinstance(raw, EpiForecasterConfig):
             # Older checkpoints pickled the config object. Rehydrate it so
             # config blocks added since then get their defaults.
-            return EpiForecasterConfig.from_dict(raw.to_dict())
-        raise ValueError(
-            f"Checkpoint config has invalid type: {type(raw).__name__}. "
-            "Expected EpiForecasterConfig or dict."
+            raw = raw.to_dict()
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"Checkpoint config has invalid type: {type(raw).__name__}. "
+                "Expected EpiForecasterConfig or dict."
+            )
+        return EpiForecasterConfig.from_dict(
+            raw,
+            overrides=overrides,
+            obsolete_keys=OBSOLETE_CHECKPOINT_CONFIG_KEYS,
         )
 
 
@@ -278,9 +299,8 @@ def load_model_from_checkpoint(
     ``device``, the config, and the checkpoint payload.
     """
     checkpoint = read_checkpoint(checkpoint_path)
-    config = checkpoint.config()
+    config = checkpoint.config(overrides)
     if overrides:
-        config = EpiForecasterConfig.apply_overrides(config, overrides)
         logger.info("Applied %d config overrides before model creation", len(overrides))
     resolved_device = resolve_device(device)
     model = build_model(config.model, device=resolved_device)

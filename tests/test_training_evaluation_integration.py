@@ -27,7 +27,7 @@ def test_train_checkpoint_and_evaluate_synthetic_dataset(tmp_path, mobility_enab
     config = make_epi_config(
         dataset_path,
         model_options={
-            "gnn_module": "gcn" if mobility_enabled else None,
+            "gnn_module": "gcn" if mobility_enabled else "",
             "type": {
                 "cases": True,
                 "regions": False,

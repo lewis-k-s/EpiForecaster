@@ -1415,16 +1415,16 @@ def evaluate_research_model(
     import torch
     from data.research_roles import load_role_manifest
     from evaluation.research_pipeline import write_research_outputs
-    from models.configs import EpiForecasterConfig
+    from models.checkpoint_restore import Checkpoint
 
     workflow_config = load_yaml(config_path)
     validate_workflow_contract(workflow_config)
     evaluation = workflow_config["evaluation"]
     overrides = [str(value) for value in evaluation.get("overrides", [])]
     saved = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    config = EpiForecasterConfig.from_dict(saved["config"])
-    original_joint = config.training.loss.joint
-    config = EpiForecasterConfig.apply_overrides(config, overrides)
+    checkpoint = Checkpoint(path=checkpoint_path, payload=saved)
+    original_joint = checkpoint.config().training.loss.joint
+    config = checkpoint.config(overrides)
     if config.training.loss.joint != original_joint:
         raise ValueError(
             "Research evaluation cannot change the trained observation objective"

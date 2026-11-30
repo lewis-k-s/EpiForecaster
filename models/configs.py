@@ -1,11 +1,15 @@
+import copy
+import logging
 import math
-from dataclasses import asdict, dataclass, field, fields
+from collections.abc import Collection, Mapping
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
-
-from typing import Any, cast
+from typing import Any, cast, get_type_hints
 
 import yaml
 from omegaconf import MISSING, DictConfig, OmegaConf
+
+logger = logging.getLogger(__name__)
 
 GNN_TYPES = ["gcn", "gat"]
 GRAPH_ADJACENCY_SOURCES = ["mobility", "spatial_knn", "spatial_queen"]
@@ -1769,76 +1773,18 @@ class EpiForecasterConfig:
         return cls.load(config_path)
 
     @classmethod
-    def apply_overrides(
-        cls, config: "EpiForecasterConfig", overrides: list[str]
-    ) -> "EpiForecasterConfig":
-        """Apply dotted-key overrides to an existing configuration object.
-
-        Args:
-            config: Existing EpiForecasterConfig instance (e.g., loaded from checkpoint).
-            overrides: List of dotted-key overrides like ``["training.learning_rate=0.001"]``.
-
-        Returns:
-            EpiForecasterConfig instance with overrides applied.
-        """
-        from omegaconf import OmegaConf
-
-        # Convert to dict, apply overrides with OmegaConf, then reconstruct
-        config_dict = config.to_dict()
-        config_cfg = OmegaConf.create(config_dict)
-        override_cfg = OmegaConf.from_dotlist(overrides)
-        merged_cfg = OmegaConf.merge(config_cfg, override_cfg)
-
-        # Use OmegaConf.to_container to get a proper dict with nested objects converted
-        merged_dict = OmegaConf.to_container(merged_cfg)
-        assert merged_dict is not None and isinstance(merged_dict, dict)
-        cls._reject_obsolete_mobility_fields(merged_dict["data"])
-
-        # Filter out fields with init=False (computed/derived fields)
-        def _filter_init_fields(dataclass_cls: type, field_dict: dict) -> dict:
-            """Remove fields that have init=False from the dict before construction."""
-            init_fields = {
-                f.name
-                for f in getattr(dataclass_cls, "__dataclass_fields__", {}).values()
-                if f.init
-            }
-            return {k: v for k, v in field_dict.items() if k in init_fields}
-
-        # Recreate nested config objects and replace top-level config
-        return cls(
-            model=ModelConfig(**_filter_init_fields(ModelConfig, merged_dict["model"])),
-            data=DataConfig(**_filter_init_fields(DataConfig, merged_dict["data"])),
-            training=TrainingParams(
-                **_filter_init_fields(TrainingParams, merged_dict["training"])
-            ),
-            output=OutputConfig(
-                **_filter_init_fields(OutputConfig, merged_dict["output"])
-            ),
-        )
-
-    @classmethod
     def load(
         cls,
         config_path: str | Path,
         *,
         overrides: list[str] | None = None,
-        strict: bool = True,
     ) -> "EpiForecasterConfig":
-        """Load configuration from YAML file with optional dotted-key overrides.
-
-        Args:
-            config_path: Path to YAML configuration file.
-            overrides: List of dotted-key overrides like ``["training.learning_rate=0.001"]``.
-            strict: If True, reject unknown keys in the configuration (raises StructuredConfigError).
-
-        Returns:
-            EpiForecasterConfig instance with all validation from ``__post_init__`` applied.
+        """Read a YAML configuration file and decode it with :meth:`from_dict`.
 
         Example:
             >>> cfg = EpiForecasterConfig.load(
             ...     "configs/train_epifor_smoke.yaml",
             ...     overrides=["training.learning_rate=0.001"],
-            ...     strict=True,
             ... )
         """
         config_path = Path(config_path)
@@ -1848,83 +1794,74 @@ class EpiForecasterConfig:
         raw = yaml.safe_load(config_path.read_text())
         if raw is None:
             raise ValueError(f"Configuration file is empty: {config_path}")
-
-        model_dict = (raw.get("model", {}) or {}).copy()
-        if "params" in model_dict:
-            params = model_dict.pop("params")
-            if params:
-                model_dict.update(params)
-
-        cfg_dict = {
-            "model": model_dict,
-            "data": raw.get("data", {}) or {},
-            "training": raw.get("training", {}) or {},
-            "output": raw.get("output", {}) or {},
-            "env": raw.get("env"),
-        }
-        cls._reject_obsolete_mobility_fields(cfg_dict["data"])
-
-        schema = OmegaConf.structured(cls)
-        file_cfg = OmegaConf.create(cfg_dict)
-        merged = OmegaConf.merge(schema, file_cfg)
-
-        if overrides:
-            override_cfg = OmegaConf.from_dotlist(overrides)
-            merged = OmegaConf.merge(merged, override_cfg)
-
-        if strict:
-            OmegaConf.set_struct(merged, True)
-
-        cfg: EpiForecasterConfig = OmegaConf.to_object(merged)  # type: ignore[assignment]
-
-        return cfg
+        return cls.from_dict(raw, overrides=overrides)
 
     def to_dict(self) -> dict:
         """Serialize configuration to a plain dictionary for YAML export."""
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, config_dict: dict) -> "EpiForecasterConfig":
-        """Reconstruct config from plain dict (e.g., loaded from checkpoint).
+    def from_dict(
+        cls,
+        config_dict: Mapping[str, Any],
+        *,
+        overrides: list[str] | None = None,
+        obsolete_keys: Collection[str] = (),
+    ) -> "EpiForecasterConfig":
+        """Decode a configuration tree. This is the one config codec.
 
-        This is the inverse of :meth:`to_dict` and is used when loading configs
-        from checkpoints where they are stored as dictionaries instead of pickled
-        objects. This makes checkpoints robust to config class changes.
+        ``config_dict`` is a parsed YAML file or a :meth:`to_dict` result, for
+        example from a checkpoint. The rules apply in this sequence:
 
-        Args:
-            config_dict: Plain dictionary with keys 'model', 'data', 'training', 'output'.
-
-        Returns:
-            Reconstructed EpiForecasterConfig instance.
+        1. Promote the keys of ``model.params`` into ``model``. Overrides that
+           start with ``model.params.`` are promoted in the same way.
+        2. Reject obsolete mobility fields.
+        3. Drop each dotted key in ``obsolete_keys`` that the tree holds, with a
+           warning. Only the checkpoint read declares obsolete keys.
+        4. Drop derived (``init=False``) fields. ``__post_init__`` computes them.
+        5. Merge the tree, then the dotted ``overrides``, onto the structured
+           schema. An unknown key is an error.
+        6. Build the dataclasses. Their ``__post_init__`` methods validate.
         """
+        tree = copy.deepcopy(dict(config_dict))
+        model = dict(tree.get("model") or {})
+        model.update(model.pop("params", None) or {})
+        tree["model"] = model
+        cls._reject_obsolete_mobility_fields(tree.get("data") or {})
+        for dotted_key in sorted(obsolete_keys):
+            _drop_obsolete_key(tree, dotted_key)
+        _drop_derived_fields(cls, tree)
 
-        def _filter_init_fields(config_class, data_dict: dict) -> dict:
-            """Filter dict to only include fields that are in the class __init__."""
-            # Get the set of field names that have init=True
-            init_fields = {f.name for f in fields(config_class) if f.init}
-            return {k: v for k, v in data_dict.items() if k in init_fields}
+        merged = OmegaConf.merge(OmegaConf.structured(cls), tree)
+        if overrides:
+            promoted = [_promote_model_params_override(item) for item in overrides]
+            merged = OmegaConf.merge(merged, OmegaConf.from_dotlist(promoted))
+        return cast("EpiForecasterConfig", OmegaConf.to_object(merged))
 
-        cls._reject_obsolete_mobility_fields(config_dict["data"])
 
-        # Reconstruct nested dataclass for curriculum
-        training_dict = config_dict["training"].copy()
-        if "curriculum" in training_dict:
-            training_dict["curriculum"] = CurriculumConfig(
-                **training_dict["curriculum"]
-            )
-        if "residual_schedule" in training_dict:
-            training_dict["residual_schedule"] = ResidualScheduleConfig(
-                **training_dict["residual_schedule"]
-            )
+def _promote_model_params_override(override: str) -> str:
+    prefix = "model.params."
+    if override.startswith(prefix):
+        return "model." + override.removeprefix(prefix)
+    return override
 
-        return cls(
-            model=ModelConfig(**_filter_init_fields(ModelConfig, config_dict["model"])),
-            data=DataConfig(**_filter_init_fields(DataConfig, config_dict["data"])),
-            training=TrainingParams(
-                **_filter_init_fields(TrainingParams, training_dict)
-            ),
-            output=OutputConfig(
-                **_filter_init_fields(OutputConfig, config_dict["output"])
-            ),
-            env=config_dict.get("env"),
-        )
+
+def _drop_obsolete_key(tree: dict[str, Any], dotted_key: str) -> None:
+    *parents, leaf = dotted_key.split(".")
+    node: Any = tree
+    for name in parents:
+        node = node.get(name) if isinstance(node, dict) else None
+    if isinstance(node, dict) and leaf in node:
+        del node[leaf]
+        logger.warning("Dropped obsolete config key %s", dotted_key)
+
+
+def _drop_derived_fields(config_class: type, tree: dict[str, Any]) -> None:
+    """Remove ``init=False`` fields; the dataclass computes them again."""
+    hints = get_type_hints(config_class)
+    for config_field in fields(config_class):
+        value = tree.get(config_field.name)
+        if not config_field.init:
+            tree.pop(config_field.name, None)
+        elif is_dataclass(hints[config_field.name]) and isinstance(value, dict):
+            _drop_derived_fields(hints[config_field.name], value)
