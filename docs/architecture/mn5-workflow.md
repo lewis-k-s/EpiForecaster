@@ -66,6 +66,9 @@ projected net deletion was too small.
 - `run_config.derive_resources`: the allocation of a run (loop 2). A
   template declares only `qos`, `runtime`, the worker count and the MPS
   clients (and `partition`, `cpus_per_task` on a CPU partition).
+- `scripts/workflow/cluster.py`: the node shape of each partition and the
+  limits of each QOS. `derive_resources` and `validate_mn5_allocation` read
+  it; the shell scripts check only the structure of the resolved allocation.
 - `scripts/workflow/run_plan.py`: the layout of a run (loop 3). The
   Snakefile builds it with the host run root; `run_support` builds it with
   the run root it gets (`/workspace/run` in the container). The two flags

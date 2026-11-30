@@ -264,6 +264,26 @@ One step of a run's workflow.
 One Slurm step in a run's allocation that runs a stage, or one part of a stage, in the container.
 _Avoid_: job, task
 
+**Allocation**:
+The Slurm resources that a run asks for and an execution holds: one node of a partition, a QOS, workers, CPUs, GPUs and wall time.
+_Avoid_: job, reservation
+
+**Partition**:
+A pool of identical nodes that an allocation can use: the MN5 accelerated (ACC) or general-purpose (GPP) nodes, or the Nord4 main nodes.
+_Avoid_: queue, cluster (for a partition)
+
+**Node shape**:
+The CPUs, GPUs and memory of one node of a partition.
+_Avoid_: node capacity, hardware profile
+
+**QOS limit**:
+A ceiling that one QOS puts on one allocation, such as wall time, GPUs, CPUs or jobs per user. It can be below the node shape.
+_Avoid_: queue limit
+
+**Worker**:
+One Slurm task in an allocation that runs trials or folds on its share of the node. Several workers can share one GPU through MPS.
+_Avoid_: rank (in prose), process
+
 **Execution**:
 One Slurm allocation's pass over a run.
 _Avoid_: execution attempt, attempt (alone), job
