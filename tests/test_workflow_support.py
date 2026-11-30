@@ -118,13 +118,15 @@ def test_ablation_smoke_uses_bounded_declarative_matrix() -> None:
         "workers": 2,
         "trials_per_worker": 4,
         "closeout_signal_seconds": 300,
-        "timeout_s": 3300,
         "sampler_seed": 42,
         "smoketest": True,
         "requeue_running": False,
         "recover_stale_running": True,
     }
-    assert smoke["resources"]["allocation"] == {
+    assert smoke["resources"]["allocation"] == {"qos": "acc_bscls", "runtime": 60}
+    rendered = run_config.derive_resources(smoke)
+    assert rendered["ablation"]["timeout_s"] == 3300
+    assert rendered["resources"]["allocation"] == {
         "account": "bsc08",
         "partition": "acc",
         "qos": "acc_bscls",
@@ -133,6 +135,7 @@ def test_ablation_smoke_uses_bounded_declarative_matrix() -> None:
         "cpus_per_task": 20,
         "gres": "gpu:2",
         "runtime": 60,
+        "mps_clients_per_gpu": 1,
     }
 
 
@@ -147,13 +150,15 @@ def test_coverage_smoke_exercises_full_campaign_subset() -> None:
         "campaign": "configs/campaigns/ablation_default_v2.yaml",
         "workers": 2,
         "closeout_signal_seconds": 600,
-        "timeout_s": 6000,
         "sampler_seed": 42,
         "smoketest": True,
         "requeue_running": False,
         "recover_stale_running": True,
     }
-    assert smoke["resources"]["allocation"] == {
+    assert smoke["resources"]["allocation"] == {"qos": "acc_bscls", "runtime": 110}
+    rendered = run_config.derive_resources(smoke)
+    assert rendered["ablation"]["timeout_s"] == 6000
+    assert rendered["resources"]["allocation"] == {
         "account": "bsc08",
         "partition": "acc",
         "qos": "acc_bscls",
@@ -162,23 +167,25 @@ def test_coverage_smoke_exercises_full_campaign_subset() -> None:
         "cpus_per_task": 20,
         "gres": "gpu:2",
         "runtime": 110,
+        "mps_clients_per_gpu": 1,
     }
 
 
 def test_ablation_timeout_reserves_the_declared_slurm_closeout() -> None:
-    config = yaml.safe_load(
-        (REPO_ROOT / "workflow/config/mn5_ablation.yaml").read_text()
-    )
+    template = run_config.load_template(REPO_ROOT / "workflow/config/mn5_ablation.yaml")
+    config = run_config.derive_resources(template)
 
     assert run_config.validate_mn5_allocation(config)["runtime"] == 420
-    assert config["ablation"]["timeout_s"] == (
-        config["resources"]["allocation"]["runtime"] * 60
-        - config["ablation"]["closeout_signal_seconds"]
-    )
+    assert config["ablation"]["timeout_s"] == 420 * 60 - 3600
 
-    config["ablation"]["timeout_s"] -= 1
-    with pytest.raises(ValueError, match="closeout_signal_seconds"):
-        run_config.validate_mn5_allocation(config)
+    template["ablation"]["timeout_s"] = 21600
+    with pytest.raises(ValueError, match="ablation.timeout_s is derived"):
+        run_config.derive_resources(template)
+
+    template["ablation"].pop("timeout_s")
+    template["resources"]["allocation"]["runtime"] = 60
+    with pytest.raises(ValueError, match="runtime must exceed"):
+        run_config.derive_resources(template)
 
 
 def _workflow_config(run_root: Path, source_root: Path) -> dict:
@@ -192,6 +199,7 @@ def _workflow_config(run_root: Path, source_root: Path) -> dict:
             "cpus_per_task": 20,
             "gres": "gpu:4",
             "runtime": 60,
+            "mps_clients_per_gpu": 1,
         }
     }
     return {
@@ -943,7 +951,9 @@ def test_mn5_profile_uses_one_preallocated_acc_node() -> None:
     profile = yaml.safe_load(
         (REPO_ROOT / "workflow/profiles/mn5/config.yaml").read_text()
     )
-    workflow = yaml.safe_load((REPO_ROOT / "workflow/config/mn5.yaml").read_text())
+    workflow = run_config.derive_resources(
+        run_config.load_template(REPO_ROOT / "workflow/config/mn5.yaml")
+    )
     coordinator = (
         REPO_ROOT / "scripts/workflow/snakemake_coordinator.sbatch"
     ).read_text()
@@ -967,6 +977,7 @@ def test_mn5_profile_uses_one_preallocated_acc_node() -> None:
         "cpus_per_task": 20,
         "gres": "gpu:4",
         "runtime": 420,
+        "mps_clients_per_gpu": 1,
     }
     assert "#SBATCH --partition=acc" in coordinator
     assert "#SBATCH --ntasks=4" in coordinator
@@ -983,44 +994,108 @@ def test_mn5_profile_uses_one_preallocated_acc_node() -> None:
     assert "--mem" not in launcher
 
 
+def _template_config(tmp_path: Path, **allocation: object) -> dict:
+    """Return the HPO fixture with the allocation choices of a template."""
+    config = _workflow_config(tmp_path / "run", tmp_path / "run/source")
+    config["resources"]["allocation"] = {
+        "qos": "acc_bscls",
+        "runtime": 60,
+        **allocation,
+    }
+    return config
+
+
 @pytest.mark.parametrize(
-    ("field", "value", "message"),
+    ("field", "value"),
     [
-        ("nodes", 2, "nodes=2"),
-        ("tasks", 5, "tasks=5"),
-        ("cpus_per_task", 19, "cpus_per_task=19"),
-        ("gres", "gpu:3", "gres='gpu:3'"),
+        ("account", "bsc08"),
+        ("nodes", 1),
+        ("tasks", 4),
+        ("cpus_per_task", 20),
+        ("gres", "gpu:4"),
     ],
 )
-def test_mn5_allocation_rejects_noncanonical_topology(
-    tmp_path: Path,
-    field: str,
-    value: int | str,
-    message: str,
+def test_template_rejects_derived_allocation_fields(
+    tmp_path: Path, field: str, value: int | str
 ) -> None:
-    config = _workflow_config(tmp_path / "run", tmp_path / "run/source")
-    config["resources"]["allocation"][field] = value
+    config = _template_config(tmp_path, **{field: value})
+
+    with pytest.raises(ValueError, match=f"allocation.{field} is derived at render"):
+        run_config.derive_resources(config)
+
+
+@pytest.mark.parametrize(
+    "field", ["gpu", "gpus", "mem_mb", "mem_mb_per_cpu", "slurm_extra"]
+)
+def test_template_rejects_unknown_allocation_fields(tmp_path: Path, field: str) -> None:
+    config = _template_config(tmp_path, **{field: 1})
+
+    with pytest.raises(ValueError, match=f"allocation.{field} is not an allocation"):
+        run_config.derive_resources(config)
+
+
+def test_render_derives_the_full_acc_allocation(tmp_path: Path) -> None:
+    config = run_config.derive_resources(_template_config(tmp_path))
+
+    assert config["resources"]["allocation"] == {
+        "account": "bsc08",
+        "partition": "acc",
+        "qos": "acc_bscls",
+        "nodes": 1,
+        "tasks": 4,
+        "cpus_per_task": 20,
+        "gres": "gpu:4",
+        "runtime": 60,
+        "mps_clients_per_gpu": 1,
+    }
+    assert (
+        run_config.validate_mn5_allocation(config) == config["resources"]["allocation"]
+    )
+
+
+def test_validation_requires_a_rendered_allocation(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="render the template first"):
+        run_config.validate_mn5_allocation(_template_config(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"qos": "gp_debug"}, "qos='gp_debug'"),
+        ({"partition": "gpu"}, "partition must be one of"),
+        ({"qos": "acc_interactive", "runtime": 121}, "at most 120 minutes"),
+        ({"qos": "acc_interactive"}, "at most 2 GPUs"),
+    ],
+)
+def test_mn5_allocation_rejects_invalid_acc_choices(
+    tmp_path: Path, change: dict, message: str
+) -> None:
+    config = _template_config(tmp_path, **change)
+    config = run_config.derive_resources(config)
 
     with pytest.raises(ValueError, match=re.escape(message)):
         run_config.validate_mn5_allocation(config)
 
 
 def _gpp_preprocess_allocation(config: dict) -> None:
+    """Make the fixture a rendered GPP preprocessing config."""
     config["workflow"]["kind"] = "preprocess"
     config["workflow"]["target"] = "preprocess"
     config["preprocessing"] = {
         "base_config": "configs/production_only/preprocess.yaml",
         "dataset_name": "synthetic_smoke",
     }
-    config["resources"]["allocation"] = {
-        "account": "bsc08",
-        "partition": "gpp",
-        "qos": "gp_bscls",
-        "nodes": 1,
-        "tasks": 1,
-        "cpus_per_task": 112,
-        "runtime": 600,
+    for section in ("optuna", "evaluation", "promotion"):
+        config.pop(section, None)
+    config["resources"] = {
+        "allocation": {
+            "partition": "gpp",
+            "qos": "gp_bscls",
+            "cpus_per_task": 112,
+            "runtime": 600,
+        }
     }
+    config.update(run_config.derive_resources(config))
 
 
 def test_mn5_allocation_accepts_cpu_only_gpp_preprocessing(tmp_path: Path) -> None:
@@ -1029,22 +1104,28 @@ def test_mn5_allocation_accepts_cpu_only_gpp_preprocessing(tmp_path: Path) -> No
 
     allocation = run_config.validate_mn5_allocation(config)
 
-    assert allocation["partition"] == "gpp"
-    assert allocation["cpus_per_task"] == 112
-    assert allocation["gres"] == "none"
+    assert allocation == {
+        "account": "bsc08",
+        "partition": "gpp",
+        "qos": "gp_bscls",
+        "nodes": 1,
+        "tasks": 1,
+        "cpus_per_task": 112,
+        "gres": "none",
+        "runtime": 600,
+        "mps_clients_per_gpu": 1,
+    }
 
 
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"gres": "gpu:1"}, "must not request GPUs"),
         ({"cpus_per_task": 113}, "cpus_per_task=113"),
         ({"qos": "acc_bscls"}, "qos='acc_bscls'"),
-        ({"tasks": 2}, "tasks=2"),
-        ({"mem_mb": 1000}, "explicit memory"),
+        ({"mps_clients_per_gpu": 2}, "MPS clients must be 1"),
     ],
 )
-def test_mn5_gpp_allocation_rejects_noncanonical_requests(
+def test_mn5_gpp_allocation_rejects_invalid_choices(
     tmp_path: Path,
     change: dict,
     message: str,
@@ -1057,17 +1138,19 @@ def test_mn5_gpp_allocation_rejects_noncanonical_requests(
         run_config.validate_mn5_allocation(config)
 
 
+def test_cpu_partition_template_keeps_cpus_and_rejects_gres(tmp_path: Path) -> None:
+    config = _template_config(
+        tmp_path, partition="gpp", qos="gp_bscls", cpus_per_task=112, gres="none"
+    )
+
+    with pytest.raises(ValueError, match="allocation.gres is derived at render"):
+        run_config.derive_resources(config)
+
+
 def test_mn5_gpp_allocation_is_preprocessing_only(tmp_path: Path) -> None:
-    config = _workflow_config(tmp_path / "run", tmp_path / "run/source")
-    config["resources"]["allocation"] = {
-        "account": "bsc08",
-        "partition": "gpp",
-        "qos": "gp_bscls",
-        "nodes": 1,
-        "tasks": 1,
-        "cpus_per_task": 112,
-        "runtime": 60,
-    }
+    config = run_config.derive_resources(
+        _template_config(tmp_path, partition="gpp", qos="gp_bscls", cpus_per_task=112)
+    )
 
     with pytest.raises(ValueError, match="only for workflow.kind='preprocess'"):
         run_config.validate_mn5_allocation(config)
@@ -1090,13 +1173,11 @@ def test_mn5_allocation_accepts_cpu_only_nord4_preprocessing(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"gres": "gpu:1"}, "must not request GPUs"),
         ({"cpus_per_task": 49}, "cpus_per_task=49"),
         ({"qos": "gp_bscls"}, "qos='gp_bscls'"),
-        ({"tasks": 2}, "tasks=2"),
     ],
 )
-def test_mn5_nord4_allocation_rejects_noncanonical_requests(
+def test_mn5_nord4_allocation_rejects_invalid_choices(
     tmp_path: Path,
     change: dict,
     message: str,
@@ -1113,22 +1194,28 @@ def test_mn5_nord4_allocation_rejects_noncanonical_requests(
 
 
 def test_mn5_allocation_scales_with_study_worker_count(tmp_path: Path) -> None:
-    config = _workflow_config(tmp_path / "run", tmp_path / "run/source")
+    config = _template_config(tmp_path)
     config["optuna"]["workers"] = 2
-    config["resources"]["allocation"].update(tasks=2, gres="gpu:2")
+
+    allocation = run_config.derive_resources(config)["resources"]["allocation"]
+
+    assert allocation["tasks"] == 2
+    assert allocation["cpus_per_task"] == 20
+    assert allocation["gres"] == "gpu:2"
+
+    config["optuna"]["workers"] = 5
+    with pytest.raises(ValueError, match="need 5 GPUs"):
+        run_config.derive_resources(config)
+
+
+def test_single_training_derives_one_task_and_one_gpu(tmp_path: Path) -> None:
+    config = _workflow_mode_config("train", tmp_path / "run")
 
     allocation = run_config.validate_mn5_allocation(config)
 
-    assert allocation["tasks"] == 2
-    assert allocation["gres"] == "gpu:2"
-
-
-def test_single_training_requires_one_task_and_one_gpu(tmp_path: Path) -> None:
-    config = _workflow_mode_config("train", tmp_path / "run")
-    config["resources"]["allocation"].update(tasks=4, gres="gpu:4")
-
-    with pytest.raises(ValueError, match="tasks=4"):
-        run_config.validate_mn5_allocation(config)
+    assert allocation["tasks"] == 1
+    assert allocation["cpus_per_task"] == 20
+    assert allocation["gres"] == "gpu:1"
 
 
 def test_stage_dvc_records_pulled_inputs(tmp_path: Path) -> None:
@@ -1748,7 +1835,10 @@ def _workflow_mode_config(kind: str, run_root: Path) -> dict:
         config["resources"] = template["resources"]
         config.pop("optuna")
         config.pop("promotion")
-    return config
+    if kind not in {"train", "evaluate", "ablation", "crossval"}:
+        return config
+    # These kinds take their allocation choices from a template.
+    return run_config.derive_resources(config)
 
 
 @pytest.mark.integration
@@ -1835,6 +1925,7 @@ def test_single_training_smoke_default_dag_reaches_evaluation(
     config["training"] = smoke["training"]
     config["evaluation"] = smoke["evaluation"]
     config["resources"] = smoke["resources"]
+    config = run_config.derive_resources(config)
     config_path = run_root / "config.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(yaml.safe_dump(config))
@@ -1867,7 +1958,7 @@ def test_profiled_training_dag_retains_one_dvc_evidence_pack(
     config["training"] = profiled["training"]
     config["evaluation"] = profiled["evaluation"]
     config["provenance"] = profiled["provenance"]
-    config["resources"] = profiled["resources"]
+    config["resources"] = run_config.derive_resources(profiled)["resources"]
     config_path = run_root / "config.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(yaml.safe_dump(config))
@@ -1902,6 +1993,7 @@ def test_preprocessing_publication_launches_a_host_slurm_step(tmp_path: Path) ->
     config["dvc"].update(template["dvc"])
     for key in ["preprocessing", "resources"]:
         config[key] = template[key]
+    config = run_config.derive_resources(config)
     config_path = run_root / "config.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(yaml.safe_dump(config))
@@ -1963,7 +2055,6 @@ def test_ablation_suite_uses_one_four_gpu_allocation_and_one_study_each(
     config["workflow"].update(kind="ablation_suite", target="ablation_suite")
     config["ablation_suite"] = {
         "closeout_signal_seconds": 1200,
-        "timeout_s": 6000,
         "studies": [
             {
                 **study,
@@ -1977,22 +2068,13 @@ def test_ablation_suite_uses_one_four_gpu_allocation_and_one_study_each(
         ],
     }
     config["dvc"]["targets"] = load_targets
-    config["resources"] = {
-        "allocation": {
-            "account": "bsc08",
-            "partition": "acc",
-            "qos": "acc_debug",
-            "nodes": 1,
-            "tasks": 4,
-            "cpus_per_task": 20,
-            "gres": "gpu:4",
-            "runtime": 120,
-        }
-    }
+    config["resources"] = {"allocation": {"qos": "acc_debug", "runtime": 120}}
     config.pop("optuna")
     config.pop("evaluation")
     config.pop("promotion")
+    config = run_config.derive_resources(config)
     assert run_config.validate_mn5_allocation(config)["gres"] == "gpu:4"
+    assert config["ablation_suite"]["timeout_s"] == 6000
     config_path = run_root / "config.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(yaml.safe_dump(config))
@@ -2425,7 +2507,7 @@ def test_train_model_rejects_tampered_resume_checkpoint(
         ("slurm_extra", "--constraint=foo --mem=1024"),
     ],
 )
-def test_snakefile_rejects_explicit_memory_during_dag_construction(
+def test_snakefile_rejects_unknown_allocation_fields_during_dag_construction(
     tmp_path: Path,
     resource_name: str,
     resource_value: int | str,
@@ -2442,7 +2524,7 @@ def test_snakefile_rejects_explicit_memory_during_dag_construction(
     result = _run_workflow_dry_run(config_path, run_root, tmp_path / "home")
 
     assert result.returncode != 0
-    assert "must not request explicit memory" in result.stdout + result.stderr
+    assert "resources.allocation has unknown fields" in result.stdout + result.stderr
 
 
 def test_promotion_refuses_to_overwrite_existing_run(tmp_path: Path) -> None:

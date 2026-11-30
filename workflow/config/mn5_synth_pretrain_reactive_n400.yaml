@@ -12,10 +12,6 @@
 # 10 x 35 min, about 10 min of test evaluation), so the run uses acc_bscls with
 # 7 h.
 
-run: {}
-source: {}
-container: {}
-
 workflow:
   kind: train
   target: train_evaluate
@@ -45,11 +41,5 @@ evaluation:
 
 resources:
   allocation:
-    account: bsc08
-    partition: acc
     qos: acc_bscls
-    nodes: 1
-    tasks: 1
-    cpus_per_task: 20
-    gres: gpu:1
     runtime: 420

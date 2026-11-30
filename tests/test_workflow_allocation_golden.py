@@ -1,7 +1,7 @@
 """Golden allocations of every checked-in MN5 workflow template.
 
-For each template under `workflow/config/`, the test records the validated
-allocation and the ablation timeouts, and compares them with
+For each template under `workflow/config/`, the test derives the allocation
+as render does, validates it and compares it and the ablation timeouts with
 `tests/golden/workflow_allocations.json`. A refactor of the allocation code
 must keep these values.
 
@@ -40,6 +40,7 @@ def _resolved(template_path: Path) -> dict[str, Any]:
     if filled is not None:
         section, field = filled
         config[section][field] = "/gpfs/checkpoints/best_model.pt"
+    config = run_config.derive_resources(config)
     record: dict[str, Any] = {"allocation": run_config.validate_mn5_allocation(config)}
     for section in ("ablation", "ablation_suite"):
         if isinstance(config.get(section), dict) and "timeout_s" in config[section]:

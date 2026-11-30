@@ -9,6 +9,7 @@ import yaml
 
 from data.preprocess import PreprocessingConfig
 from scripts.workflow.run_config import (
+    derive_resources,
     load_template,
     preprocessing_dataset_name,
     validate_mn5_allocation,
@@ -28,7 +29,7 @@ MOBILITY_PATH = (
 def test_template_is_a_valid_preprocess_workflow() -> None:
     template = load_template(TEMPLATE)
     assert validate_workflow_contract(template) == "preprocess"
-    allocation = validate_mn5_allocation(template)
+    allocation = validate_mn5_allocation(derive_resources(template))
     assert allocation["partition"] == "gpp"
     assert allocation["qos"] == "gp_debug"
     assert allocation["runtime"] <= 120

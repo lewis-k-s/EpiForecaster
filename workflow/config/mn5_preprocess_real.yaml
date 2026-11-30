@@ -21,10 +21,6 @@
 # data/processed/real_with_id_v2.zarr.zip.dvc in a Git branch. The previous
 # real_with_id dataset keeps its own pointer; consumers move to v2 explicitly.
 
-run: {}
-source: {}
-container: {}
-
 workflow:
   kind: preprocess
   target: preprocess
@@ -52,11 +48,8 @@ preprocessing:
 
 resources:
   allocation:
-    account: bsc08
     partition: gpp
     qos: gp_debug
-    nodes: 1
-    tasks: 1
     # GPP grants about 1.87 GB per CPU: 48 CPUs give about 90 GB.
     cpus_per_task: 48
     runtime: 90

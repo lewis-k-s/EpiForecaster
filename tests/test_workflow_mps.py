@@ -352,21 +352,21 @@ def test_missing_gpu_uuid_fails_before_any_daemon(tmp_path: Path) -> None:
 
 
 def _allocation_config(tmp_path: Path, **allocation) -> dict:
+    """Return an HPO config whose allocation holds only template choices."""
     run_root = tmp_path / "runs/test-run"
     config = _workflow_config(run_root, run_root / "source")
     config["optuna"]["workers"] = 8
-    config["resources"]["allocation"] |= {
+    config["resources"]["allocation"] = {
         "qos": "acc_debug",
-        "tasks": 8,
-        "cpus_per_task": 5,
-        "gres": "gpu:2",
+        "runtime": 60,
         "mps_clients_per_gpu": 4,
     } | allocation
     return config
 
 
 def test_allocation_accepts_mps_packing(tmp_path: Path) -> None:
-    allocation = run_config.validate_mn5_allocation(_allocation_config(tmp_path))
+    config = run_config.derive_resources(_allocation_config(tmp_path))
+    allocation = run_config.validate_mn5_allocation(config)
 
     assert allocation["mps_clients_per_gpu"] == 4
     assert allocation["tasks"] == 8
@@ -375,9 +375,11 @@ def test_allocation_accepts_mps_packing(tmp_path: Path) -> None:
 
 
 def test_allocation_defaults_to_one_client_per_gpu(tmp_path: Path) -> None:
-    config = _workflow_config(tmp_path / "run", tmp_path / "run/source")
+    config = _allocation_config(tmp_path)
+    config["optuna"]["workers"] = 4
+    config["resources"]["allocation"].pop("mps_clients_per_gpu")
 
-    allocation = run_config.validate_mn5_allocation(config)
+    allocation = run_config.derive_resources(config)["resources"]["allocation"]
 
     assert allocation["mps_clients_per_gpu"] == 1
     assert allocation["cpus_per_task"] == 20
@@ -386,26 +388,26 @@ def test_allocation_defaults_to_one_client_per_gpu(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("override", "message"),
     [
-        ({"tasks": 4}, "tasks=4"),
-        ({"cpus_per_task": 10}, "cpus_per_task=10"),
-        ({"gres": "gpu:4"}, "gres='gpu:4'"),
+        ({"tasks": 8}, "tasks is derived"),
+        ({"cpus_per_task": 5}, "cpus_per_task is derived"),
+        ({"gres": "gpu:2"}, "gres is derived"),
         ({"mps_clients_per_gpu": 3}, "multiple of"),
-        ({"mps_clients_per_gpu": 0}, "at least 1"),
-        ({"mps_clients_per_gpu": True}, "at least 1"),
-        ({"mps_clients_per_gpu": 1}, "between 1 and 4"),
+        ({"mps_clients_per_gpu": 0}, "positive integer"),
+        ({"mps_clients_per_gpu": True}, "positive integer"),
+        ({"mps_clients_per_gpu": 1}, "need 8 GPUs"),
     ],
 )
 def test_allocation_rejects_inconsistent_mps_packing(
     tmp_path: Path, override: dict, message: str
 ) -> None:
     with pytest.raises(ValueError) as error:
-        run_config.validate_mn5_allocation(_allocation_config(tmp_path, **override))
+        run_config.derive_resources(_allocation_config(tmp_path, **override))
 
     assert message in str(error.value)
 
 
 def test_allocation_rejects_mps_for_other_workflow_kinds(tmp_path: Path) -> None:
-    config = _allocation_config(tmp_path, tasks=1, cpus_per_task=20, gres="gpu:1")
+    config = _allocation_config(tmp_path, mps_clients_per_gpu=2)
     config["workflow"]["kind"] = "train"
     config["training"] = {
         "base_config": "configs/x.yaml",
@@ -413,14 +415,15 @@ def test_allocation_rejects_mps_for_other_workflow_kinds(tmp_path: Path) -> None
         "model_id": "m",
     }
     config["evaluation"] = {"split": "test"}
-    config["resources"]["allocation"]["mps_clients_per_gpu"] = 2
+    for section in ("optuna", "promotion"):
+        config.pop(section)
 
     with pytest.raises(ValueError, match="only for"):
-        run_config.validate_mn5_allocation(config)
+        run_config.derive_resources(config)
 
 
 def test_dispatch_request_carries_mps_clients(tmp_path: Path) -> None:
-    config = _allocation_config(tmp_path)
+    config = run_config.derive_resources(_allocation_config(tmp_path))
     config["container"] = {
         "sif": "/containers/runtime.sif",
         "digest_file": "/containers/runtime.sif.sha256",

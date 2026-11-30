@@ -2,10 +2,6 @@
 # scripts/workflow/mn5_workflow.sh. Scientific and resource settings below are
 # copied into the immutable run config and provenance manifest.
 
-run: {}
-source: {}
-container: {}
-
 workflow:
   kind: hpo
   target: hpo
@@ -44,11 +40,5 @@ promotion:
 
 resources:
   allocation:
-    account: bsc08
-    partition: acc
     qos: acc_bscls
-    nodes: 1
-    tasks: 4
-    cpus_per_task: 20
-    gres: gpu:4
     runtime: 420

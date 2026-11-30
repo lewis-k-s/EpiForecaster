@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 from scripts.workflow.run_config import (
+    derive_resources,
     load_template,
     validate_mn5_allocation,
-    validate_workflow_contract,
 )
 
 TEMPLATES = sorted(Path("workflow/config").glob("*.yaml"))
@@ -91,15 +91,11 @@ def test_template_resolves_and_passes_contract(path: Path) -> None:
         and document["evaluation"].get("checkpoint") is None
     ):
         pytest.skip("copy-and-fill template")
-    validate_workflow_contract(document)
-    validate_mn5_allocation(document)
+    validate_mn5_allocation(derive_resources(document))
 
 
 def test_ablation_smoke_overlay_resolves_to_frozen_mapping() -> None:
     assert load_template(Path("workflow/config/mn5_ablation_smoke.yaml")) == {
-        "run": {},
-        "source": {},
-        "container": {},
         "workflow": {"kind": "ablation", "target": "ablation"},
         "dvc": {
             "targets": [
@@ -114,22 +110,10 @@ def test_ablation_smoke_overlay_resolves_to_frozen_mapping() -> None:
             "workers": 2,
             "trials_per_worker": 4,
             "closeout_signal_seconds": 300,
-            "timeout_s": 3300,
             "sampler_seed": 42,
             "smoketest": True,
             "recover_stale_running": True,
             "requeue_running": False,
         },
-        "resources": {
-            "allocation": {
-                "account": "bsc08",
-                "partition": "acc",
-                "qos": "acc_bscls",
-                "nodes": 1,
-                "tasks": 2,
-                "cpus_per_task": 20,
-                "gres": "gpu:2",
-                "runtime": 60,
-            }
-        },
+        "resources": {"allocation": {"qos": "acc_bscls", "runtime": 60}},
     }
