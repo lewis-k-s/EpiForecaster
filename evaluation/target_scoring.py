@@ -5,17 +5,20 @@ batch, aligned to the forecast horizon. A ``TargetScorer`` accumulates every
 per-target indicator over the batches and returns the target's canonical metric
 keys. The latent-information accumulator and the granular writer are shared by
 all targets; a scorer feeds them but does not own them.
+
+The model and the baseline models are the two adapters at this seam: both give
+a ``TargetForecast`` per batch, so both get the same masks, censoring, WIS grid,
+intervals, region-set metrics and granular columns.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 
-from evaluation.granular_export import GranularEvalWriter
 from evaluation.latent_information import TorchLatentInformationAccumulator
 from evaluation.losses import JointInferenceLoss
 from evaluation.metrics import (
@@ -59,12 +62,19 @@ _RELEVANT_SOURCE_TARGET_KEYS = {
 NodeStats = dict[int, dict[str, float]]
 
 
+class GranularRowWriter(Protocol):
+    """Receives the granular rows of one target and batch."""
+
+    def write_rows(self, **kwargs: Any) -> None: ...
+
+
 @dataclass(frozen=True)
 class TargetForecast:
     """One target's forecast and observations for one batch, on the horizon.
 
     ``prediction`` is the point forecast and ``loc``/``scale`` the predictive
-    distribution the loss scores. ``weights`` are the supervision weights.
+    distribution the loss scores. ``scale`` is None for a point forecast, which
+    gets no probabilistic scores. ``weights`` are the supervision weights.
     ``latent`` is the relevant latent source and ``true_latent`` its stored
     truth, when the dataset has one.
     """
@@ -72,7 +82,7 @@ class TargetForecast:
     head: str
     prediction: torch.Tensor
     loc: torch.Tensor
-    scale: torch.Tensor
+    scale: torch.Tensor | None
     observed: torch.Tensor
     observed_mask: torch.Tensor | None
     weights: torch.Tensor
@@ -181,7 +191,7 @@ class TargetScorer:
         compile_step: bool = False,
         region_set_members: dict[str, torch.Tensor] | None = None,
         latent_information: TorchLatentInformationAccumulator | None = None,
-        granular_writer: GranularEvalWriter | None = None,
+        granular_writer: GranularRowWriter | None = None,
         temporal_coords: Sequence[Any] | None = None,
         region_ids: Sequence[Any] | None = None,
         region_labels: Sequence[Any] | None = None,
@@ -233,23 +243,26 @@ class TargetScorer:
             sample_weights=forecast.weights,
         )
         self._accumulate_node_stats(nodes, diff, abs_diff, effective_weights)
-        batch_scores = self._distribution.update(
-            loc=forecast.loc,
-            scale=forecast.scale,
-            targets=forecast.observed,
-            observed_mask=forecast.observed_mask,
-            sample_weights=forecast.weights,
-        )
-        for name, member in self._region_set_members.items():
-            in_set = member[nodes.to(member.device)].to(forecast.weights.dtype)
-            in_set = in_set.reshape(-1, *([1] * (forecast.weights.dim() - 1)))
-            self._region_set_distributions[name].update(
+        scale = forecast.scale
+        batch_scores = None
+        if scale is not None:
+            batch_scores = self._distribution.update(
                 loc=forecast.loc,
-                scale=forecast.scale,
+                scale=scale,
                 targets=forecast.observed,
                 observed_mask=forecast.observed_mask,
-                sample_weights=forecast.weights * in_set,
+                sample_weights=forecast.weights,
             )
+            for name, member in self._region_set_members.items():
+                in_set = member[nodes.to(member.device)].to(forecast.weights.dtype)
+                in_set = in_set.reshape(-1, *([1] * (forecast.weights.dim() - 1)))
+                self._region_set_distributions[name].update(
+                    loc=forecast.loc,
+                    scale=scale,
+                    targets=forecast.observed,
+                    observed_mask=forecast.observed_mask,
+                    sample_weights=forecast.weights * in_set,
+                )
         self._observation_latent.update(
             full_prediction=forecast.prediction,
             relevant_latent=forecast.latent,
@@ -279,13 +292,14 @@ class TargetScorer:
                 targets=forecast.observed,
                 weights=forecast.weights,
             )
-            self._mechanistic_distribution.update(
-                loc=forecast.mechanistic,
-                scale=forecast.scale,
-                targets=forecast.observed,
-                observed_mask=forecast.observed_mask,
-                sample_weights=forecast.weights,
-            )
+            if scale is not None:
+                self._mechanistic_distribution.update(
+                    loc=forecast.mechanistic,
+                    scale=scale,
+                    targets=forecast.observed,
+                    observed_mask=forecast.observed_mask,
+                    sample_weights=forecast.weights,
+                )
         if self._granular_writer is not None:
             self._granular_writer.write_rows(
                 batch_data=batch_data,
@@ -293,14 +307,16 @@ class TargetScorer:
                 predictions=forecast.prediction,
                 targets=forecast.observed,
                 weights=effective_weights,
-                nll=batch_scores.nll,
-                crps=batch_scores.crps,
-                wis=batch_scores.wis,
+                nll=None if batch_scores is None else batch_scores.nll,
+                crps=None if batch_scores is None else batch_scores.crps,
+                wis=None if batch_scores is None else batch_scores.wis,
                 distribution_loc=forecast.loc,
-                distribution_scale=forecast.scale,
-                distribution_family=self._distribution_family,
-                distribution_df=self._distribution_df,
-                intervals=batch_scores.intervals,
+                distribution_scale=scale,
+                distribution_family=None
+                if scale is None
+                else self._distribution_family,
+                distribution_df=None if scale is None else self._distribution_df,
+                intervals=None if batch_scores is None else batch_scores.intervals,
                 mechanistic_predictions=forecast.mechanistic,
                 residual_contributions=forecast.residual,
                 relevant_latent_name=forecast.latent_source,

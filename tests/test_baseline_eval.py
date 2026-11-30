@@ -10,7 +10,6 @@ import pytest
 import torch
 
 from evaluation.baseline_eval import (
-    _compute_metrics_from_granular_rows,
     _resolve_baseline_models,
     compare_model_metrics_against_baselines,
     run_same_slice_baseline_evaluation,
@@ -82,6 +81,7 @@ class _DummyModelConfig:
 class _DummyTrainingConfig:
     def __init__(self) -> None:
         self.loss = None
+        self.crossval_manifest_path = None
 
 
 class _DummyConfig:
@@ -906,16 +906,15 @@ def test_run_same_slice_baseline_evaluation_writes_sarimax_normal_metrics(
     metadata = json.loads(artifacts["baseline_metadata"].read_text(encoding="utf-8"))
 
     assert set(granular_df["model"].unique()) == {"sarimax_normal"}
-    assert {"prediction_scale", "nll", "crps", "coverage_80"}.issubset(
+    assert {"distribution_scale", "nll", "crps", "wis", "covered_80"}.issubset(
         granular_df.columns
     )
-    assert granular_df["prediction_scale"].notna().all()
-    assert granular_df["nll"].notna().all()
-    assert granular_df["crps"].notna().all()
-    assert {"crps_mean", "nll_mean", "coverage_80_mean"}.issubset(aggregate_df.columns)
-    assert aggregate_df["crps_mean"].notna().all()
-    assert aggregate_df["nll_mean"].notna().all()
-    assert metadata["schema_version"] == "2"
+    for column in ("distribution_scale", "nll", "crps", "wis"):
+        assert granular_df[column].notna().all()
+    assert set(granular_df["distribution_family"]) == {"normal"}
+    probabilistic_columns = ["crps_mean", "nll_mean", "wis_mean", "coverage_80_mean"]
+    assert aggregate_df[probabilistic_columns].notna().all().all()
+    assert metadata["schema_version"] == "3"
 
 
 def test_run_same_slice_baseline_evaluation_skips_unstable_granular_rows(
@@ -939,6 +938,7 @@ def test_run_same_slice_baseline_evaluation_skips_unstable_granular_rows(
             fit_status="fit_success",
             fallback_reason="",
             model_order="order=(1, 1, 1)",
+            prediction_scale=None,
         )
 
     monkeypatch.setattr(baseline_eval, "_predict_univariate_baseline", _huge_pred)
@@ -954,43 +954,6 @@ def test_run_same_slice_baseline_evaluation_skips_unstable_granular_rows(
     aggregate_df = pd.read_csv(artifacts["baseline_aggregate_metrics"])
     assert granular_df.empty
     assert aggregate_df.empty
-
-
-def test_compute_metrics_from_granular_rows_filters_non_finite_values() -> None:
-    rows = pd.DataFrame(
-        [
-            {
-                "observed": 1.0,
-                "abs_error": 0.5,
-                "sq_error": 0.25,
-                "fit_status": "fit_success",
-            },
-            {
-                "observed": np.inf,
-                "abs_error": 1.0,
-                "sq_error": 1.0,
-                "fit_status": "fit_success",
-            },
-            {
-                "observed": 2.0,
-                "abs_error": np.nan,
-                "sq_error": 4.0,
-                "fit_status": "fit_success",
-            },
-            {
-                "observed": 3.0,
-                "abs_error": 1.5,
-                "sq_error": np.inf,
-                "fit_status": "fallback_last_observed",
-            },
-        ]
-    )
-
-    metrics = _compute_metrics_from_granular_rows(rows)
-    assert metrics["observed_count"] == pytest.approx(1.0)
-    assert metrics["mae"] == pytest.approx(0.5)
-    assert metrics["rmse"] == pytest.approx(0.5)
-    assert metrics["primary_success_rate"] == pytest.approx(1.0)
 
 
 def test_run_same_slice_baseline_evaluation_weekly_heads_use_observed_cadence(
@@ -1329,3 +1292,170 @@ def test_baseline_scores_match_characterization(tmp_path: Path, monkeypatch) -> 
                 equal_nan=True,
             )
             assert row["observed_count_mean"] == 4.0
+
+
+def _run_fixed_normal_baseline(
+    tmp_path: Path, monkeypatch, *, censored: bool
+) -> tuple[dict[str, Path], SimpleNamespace, _DummyConfig]:
+    """Run sarimax_normal with a fixed location and scale on the fixture."""
+    import evaluation.baseline_eval as baseline_eval
+    import evaluation.baseline_models as baseline_models
+
+    batch = _make_same_slice_batch()
+    batch.cases_target = torch.tensor([[0.0, 3.0], [3.5, 0.0]], dtype=torch.float32)
+    loader = _SameSliceLoader([batch])
+    loader.dataset._region_ids = ["r0", "r1"]
+    config = _DummyConfig(input_window_length=3, forecast_horizon=2)
+    config.model.observation_heads.censored_location = censored
+    config.training.crossval_manifest_path = "manifest.json"
+    monkeypatch.setattr(
+        baseline_eval, "build_loader_from_config", lambda **kwargs: (loader, None)
+    )
+    monkeypatch.setattr(
+        baseline_eval,
+        "load_manifest_region_sets",
+        lambda path: {"first": frozenset({"r0"})},
+    )
+    monkeypatch.setattr(
+        baseline_models,
+        "_fit_best_sarimax_normal",
+        lambda horizon, **kwargs: (
+            np.array([-0.2, 2.5]),
+            np.array([0.4, 0.7]),
+            "order=(1,0,0)",
+        ),
+    )
+    artifacts = run_same_slice_baseline_evaluation(
+        config=config,
+        output_dir=tmp_path,
+        models=["sarimax_normal", "last_observed"],
+        split="test",
+    )
+    return artifacts, batch, config
+
+
+def test_baseline_and_model_rows_get_identical_scores(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from evaluation.granular_export import GranularEvalWriter
+    from evaluation.losses import get_loss_from_config
+    from evaluation.target_scoring import TargetForecast, TargetScorer
+
+    artifacts, batch, config = _run_fixed_normal_baseline(
+        tmp_path / "baseline", monkeypatch, censored=True
+    )
+    criterion = get_loss_from_config(
+        config.training.loss,
+        data_config=config.data,
+        observation_heads_config=config.model.observation_heads,
+        input_window_length=config.model.input_window_length,
+        forecast_horizon=config.model.forecast_horizon,
+    )
+    targets = {
+        "cases": batch.cases_target,
+        "cases_mask": batch.cases_target_mask,
+    }
+    supervision = criterion.compute_observation_supervision(
+        targets, device=torch.device("cpu"), batch_data=batch
+    )["cases"]
+    loc = torch.tensor([[-0.2, 2.5], [-0.2, 2.5]], dtype=torch.float64)
+    granular_path = tmp_path / "model_granular.csv"
+    writer = GranularEvalWriter(path=granular_path, split_name="test")
+    scorer = TargetScorer(
+        "cases",
+        criterion=criterion,
+        device=torch.device("cpu"),
+        horizon=2,
+        granular_writer=writer,
+        region_ids=["r0", "r1"],
+    )
+    scorer.update(
+        TargetForecast(
+            head="cases",
+            prediction=loc,
+            loc=loc,
+            scale=torch.tensor([[0.4, 0.7], [0.4, 0.7]], dtype=torch.float64),
+            observed=supervision["target"],
+            observed_mask=batch.cases_target_mask,
+            weights=supervision["weights"],
+            mechanistic=None,
+            residual=None,
+            latent_source="",
+            latent=None,
+            true_latent=None,
+        ),
+        batch_data=batch,
+    )
+    writer.close()
+    model_metrics = scorer.finalize().metrics
+    model_rows = pd.read_csv(granular_path)
+
+    aggregate_df = pd.read_csv(artifacts["baseline_aggregate_metrics"])
+    baseline_row = aggregate_df[
+        (aggregate_df["model"] == "sarimax_normal")
+        & (aggregate_df["target"] == "cases")
+    ].iloc[0]
+    for column, key in {
+        "mae_mean": "mae_cases_log1p_per_100k",
+        "nll_mean": "nll_cases_log1p_per_100k",
+        "crps_mean": "crps_cases_log1p_per_100k",
+        "wis_mean": "wis_cases_log1p_per_100k",
+        "coverage_80_mean": "coverage_80_cases",
+        "interval_width_80_mean": "interval_width_80_cases_log1p_per_100k",
+    }.items():
+        assert baseline_row[column] == pytest.approx(model_metrics[key], abs=1e-6)
+
+    granular_df = _read_baseline_granular(artifacts["baseline_granular"])
+    baseline_rows = granular_df[
+        (granular_df["model"] == "sarimax_normal") & (granular_df["target"] == "cases")
+    ]
+    columns = ["nll", "crps", "wis", "interval_low_80", "interval_high_80"]
+    np.testing.assert_allclose(
+        baseline_rows[columns].to_numpy(dtype=np.float64),
+        model_rows[columns].to_numpy(dtype=np.float64),
+        rtol=0,
+        atol=1e-6,
+    )
+
+
+def test_baseline_scores_follow_censoring(tmp_path: Path, monkeypatch) -> None:
+    from evaluation.distribution_scores import censored_normal_crps, normal_crps
+
+    loc = torch.tensor(-0.2)
+    scale = torch.tensor(0.4)
+    zero = torch.tensor(0.0)
+    for censored, crps in (
+        (False, normal_crps(loc, scale, zero)),
+        (True, censored_normal_crps(loc, scale, zero)),
+    ):
+        artifacts, _, _ = _run_fixed_normal_baseline(
+            tmp_path / str(censored), monkeypatch, censored=censored
+        )
+        granular_df = _read_baseline_granular(artifacts["baseline_granular"])
+        zero_row = granular_df[
+            (granular_df["model"] == "sarimax_normal")
+            & (granular_df["target"] == "cases")
+            & (granular_df["node_id"] == 0)
+            & (granular_df["horizon"] == 1)
+        ].iloc[0]
+        assert zero_row["observed"] == 0.0
+        assert zero_row["crps"] == pytest.approx(float(crps), abs=1e-6)
+    assert float(censored_normal_crps(loc, scale, zero)) != pytest.approx(
+        float(normal_crps(loc, scale, zero)), abs=1e-3
+    )
+
+
+def test_baseline_region_set_scores(tmp_path: Path, monkeypatch) -> None:
+    artifacts, _, _ = _run_fixed_normal_baseline(tmp_path, monkeypatch, censored=True)
+    aggregate_df = pd.read_csv(artifacts["baseline_aggregate_metrics"]).set_index(
+        ["model", "target"]
+    )
+    columns = [f"region_set_first_{name}_mean" for name in ("nll", "crps", "wis")]
+    assert aggregate_df.loc[("sarimax_normal", "cases"), columns].notna().all()
+    # A point baseline has no predictive distribution, so no probabilistic score.
+    point_row = aggregate_df.loc[("last_observed", "cases")]
+    assert point_row[[*columns, "wis_mean", "crps_mean"]].isna().all()
+    assert point_row["mae_mean"] >= 0.0
+    granular_df = _read_baseline_granular(artifacts["baseline_granular"])
+    point_rows = granular_df[granular_df["model"] == "last_observed"]
+    assert point_rows[["distribution_scale", "wis"]].isna().all().all()
