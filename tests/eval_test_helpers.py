@@ -77,9 +77,7 @@ def install_eval_cli_harness(
     monkeypatch.setattr(
         "utils.run_discovery.extract_run_from_checkpoint_path", lambda _path: None
     )
-    monkeypatch.setattr(
-        "evaluation.eval_loop.eval_checkpoint", fake_eval_checkpoint
-    )
+    monkeypatch.setattr("evaluation.eval_loop.eval_checkpoint", fake_eval_checkpoint)
     monkeypatch.setattr(
         "evaluation.selection.select_nodes_by_loss", fake_select_nodes_by_loss
     )
