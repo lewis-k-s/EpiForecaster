@@ -17,31 +17,7 @@ if WORKFLOW_KIND == "train":
         log:
             str(RUN_ROOT / "logs/train_model.log")
         params:
-            command=slurm_step(
-                container_command(
-                    [
-                        "python",
-                        "-m",
-                        "scripts.workflow.run_support",
-                        "train",
-                        "--config",
-                        CONTAINER_CONFIG,
-                        "--source-root",
-                        CONTAINER_SOURCE,
-                        "--run-root",
-                        CONTAINER_RUN,
-                    ],
-                    run_root=RUN_ROOT,
-                    source_root=SOURCE_ROOT,
-                    sif=SIF,
-                    dvc_remote=DVC_REMOTE,
-                    dvc_cache=DVC_CACHE,
-                    stage_data=True,
-                    nv=True,
-                    cpus=CPUS_PER_TASK,
-                ),
-                CPUS_PER_TASK,
-            )
+            command=STEPS.gpu_step("train", source_root=True)
         shell:
             "{params.command} > {log:q} 2>&1"
 
@@ -73,28 +49,12 @@ if WORKFLOW_KIND == "train":
             log:
                 str(RUN_ROOT / "logs/retain_training_evidence.log")
             params:
-                command=container_command(
-                    [
-                        "python",
-                        "-m",
-                        "scripts.workflow.run_support",
-                        "retain-training-evidence",
-                        "--config",
-                        CONTAINER_CONFIG,
-                        "--run-root",
-                        CONTAINER_RUN,
-                        "--model-root",
-                        CONTAINER_RUN / TRAINING_ROOT.relative_to(RUN_ROOT),
-                    ],
-                    run_root=RUN_ROOT,
-                    source_root=SOURCE_ROOT,
-                    sif=SIF,
-                    dvc_remote=DVC_REMOTE,
-                    dvc_cache=DVC_CACHE,
-                    dvc_mode="push",
-                    cpus=CPUS_PER_TASK,
+                command=STEPS.dvc_step(
+                    "retain-training-evidence",
+                    "--model-root",
+                    CONTAINER_RUN / TRAINING_ROOT.relative_to(RUN_ROOT),
+                    mode="push",
                     promotion_root=str(RUN_ROOT / "evidence"),
-                    host_step=True,
                 )
             shell:
                 "{params.command} > {log:q} 2>&1"

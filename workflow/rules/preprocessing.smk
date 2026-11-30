@@ -16,31 +16,7 @@ if WORKFLOW_KIND == "preprocess":
         log:
             str(RUN_ROOT / "logs/preprocess_dataset.log")
         params:
-            command=slurm_step(
-                container_command(
-                    [
-                        "python",
-                        "-m",
-                        "scripts.workflow.run_support",
-                        "preprocess",
-                        "--config",
-                        CONTAINER_CONFIG,
-                        "--source-root",
-                        CONTAINER_SOURCE,
-                        "--run-root",
-                        CONTAINER_RUN,
-                    ],
-                    run_root=RUN_ROOT,
-                    source_root=SOURCE_ROOT,
-                    sif=SIF,
-                    dvc_remote=DVC_REMOTE,
-                    dvc_cache=DVC_CACHE,
-                    stage_data=True,
-                    cpus=CPUS_PER_TASK,
-                ),
-                CPUS_PER_TASK,
-                gpu=False,
-            )
+            command=STEPS.cpu_step("preprocess", source_root=True, stage_data=True)
         shell:
             "{params.command} > {log:q} 2>&1"
 
@@ -57,26 +33,10 @@ if WORKFLOW_KIND == "preprocess":
         log:
             str(RUN_ROOT / "logs/publish_preprocessed.log")
         params:
-            command=container_command(
-                [
-                    "python",
-                    "-m",
-                    "scripts.workflow.run_support",
-                    "publish-preprocessed",
-                    "--config",
-                    CONTAINER_CONFIG,
-                    "--run-root",
-                    CONTAINER_RUN,
-                ],
-                run_root=RUN_ROOT,
-                source_root=SOURCE_ROOT,
-                sif=SIF,
-                dvc_remote=DVC_REMOTE,
-                dvc_cache=DVC_CACHE,
-                dvc_mode="push",
-                cpus=CPUS_PER_TASK,
+            command=STEPS.dvc_step(
+                "publish-preprocessed",
+                mode="push",
                 promotion_root=str(PREPROCESSING_ROOT),
-                host_step=True,
             )
         shell:
             "{params.command} > {log:q} 2>&1"

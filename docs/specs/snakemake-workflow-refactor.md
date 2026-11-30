@@ -105,6 +105,25 @@ Snakefile, it has one method per named step shape, and it takes a
    A: No. It runs the host Python, not the container. It stays in the
    Snakefile until loop 3 or candidate 5.
 
+### Implementation notes
+
+- `StepBuilder` in `workflow/steps.py` has `gpu_step`, `cpu_step`,
+  `dvc_step` and `worker_launch`. The Snakefile makes it one time as `STEPS`.
+- `source_root=True` puts `--source-root /workspace/source` between
+  `--config` and `--run-root`. `stage-data`, `train`, `preprocess` and
+  `crossval-train-fold` use it.
+- Explicit keywords: `dvc_step(cpus=1)` for `stage_data`, because the DVC
+  pull uses one CPU and not the task CPUs. `cpu_step(stage_data=True)` for
+  `preprocess` and `finalize-ablation`, because they read the staged data.
+  `cpu_step(input_paths=...)` for `finalize-ablation` with
+  `reuse_evidence_dir`.
+- `dvc_step` rejects a promotion root on a pull.
+- Removed dead code: `crossval_worker_arguments` (the fold steps use
+  `gpu_step`) and `EVALUATION_INPUT_PATHS` (always empty).
+- The golden test (`tests/test_workflow_step_golden.py`) removes the
+  `--source` list from the dependency-contract command. That list is the
+  source inventory, and it changes when a file is added.
+
 ### Acceptance
 
 - No rule file calls `container_command` or `slurm_step`.

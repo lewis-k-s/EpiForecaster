@@ -19,31 +19,8 @@ if WORKFLOW_KIND in {"train", "evaluate", "hpo"}:
         log:
             str(RUN_ROOT / "logs/evaluate_model.log")
         params:
-            command=slurm_step(
-                container_command(
-                    [
-                        "python",
-                        "-m",
-                        "scripts.workflow.run_support",
-                        "evaluate",
-                        "--config",
-                        CONTAINER_CONFIG,
-                        "--run-root",
-                        CONTAINER_RUN,
-                        "--checkpoint",
-                        EVALUATION_CONTAINER_CHECKPOINT,
-                    ],
-                    run_root=RUN_ROOT,
-                    source_root=SOURCE_ROOT,
-                    sif=SIF,
-                    dvc_remote=DVC_REMOTE,
-                    dvc_cache=DVC_CACHE,
-                    stage_data=True,
-                    nv=True,
-                    cpus=CPUS_PER_TASK,
-                    input_paths=EVALUATION_INPUT_PATHS,
-                ),
-                CPUS_PER_TASK,
+            command=STEPS.gpu_step(
+                "evaluate", "--checkpoint", EVALUATION_CONTAINER_CHECKPOINT
             )
         shell:
             "{params.command} > {log:q} 2>&1"
