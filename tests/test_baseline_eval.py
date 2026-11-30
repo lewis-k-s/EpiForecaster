@@ -1293,3 +1293,163 @@ def test_compare_model_metrics_against_same_slice_baselines_uses_direct_aggregat
         & (deltas["metric"] == "r2")
     ]["delta_model_minus_baseline"].iloc[0]
     assert cases_r2 == pytest.approx(0.2)
+
+
+def _patch_characterization_fits(monkeypatch) -> None:
+    import evaluation.baseline_models as baseline_models
+
+    monkeypatch.setattr(
+        baseline_models,
+        "_fit_var_joint",
+        lambda train_values, horizon, **kwargs: (
+            np.arange(horizon * train_values.shape[1], dtype=np.float64).reshape(
+                horizon, -1
+            )
+            * 0.25
+            + 0.5,
+            "k_ar=1",
+        ),
+    )
+    monkeypatch.setattr(
+        baseline_models,
+        "_fit_best_sarimax_normal",
+        lambda train_values, horizon, **kwargs: (
+            np.nanmean(train_values) + 0.1 * np.arange(horizon),
+            0.3 + 0.2 * np.arange(horizon),
+            "order=(1,0,0)",
+        ),
+    )
+
+
+# Baseline forecasts on the same-slice fixture: (location rows per window,
+# scale per horizon or None). Recorded before baselines used the TargetScorer.
+_CHARACTERIZED_FORECASTS = {
+    "last_observed": {
+        "hospitalizations": ([[3.0, 3.0], [4.0, 4.0]], None),
+        "wastewater": ([[1.0, 1.0], [1.4, 1.4]], None),
+        "cases": ([[2.0, 2.0], [3.0, 3.0]], None),
+        "deaths": ([[1.0, 1.0], [1.4, 1.4]], None),
+    },
+    "sarima": {
+        "hospitalizations": ([[3.0, 3.0], [4.0, 4.0]], None),
+        "wastewater": ([[1.0, 1.0], [1.4, 1.4]], None),
+        "cases": ([[2.0, 2.0], [3.0, 3.0]], None),
+        "deaths": ([[1.0, 1.0], [1.4, 1.4]], None),
+    },
+    "var": {
+        "hospitalizations": ([[0.5, 1.5], [0.5, 1.5]], None),
+        "wastewater": ([[0.75, 1.75], [0.75, 1.75]], None),
+        "cases": ([[1.0, 2.0], [1.0, 2.0]], None),
+        "deaths": ([[1.25, 2.25], [1.25, 2.25]], None),
+    },
+    "sarimax_normal": {
+        "hospitalizations": ([[2.0, 2.1], [3.0, 3.1]], [0.3, 0.5]),
+        "wastewater": ([[0.7 + 1 / 30, 0.8 + 1 / 30], [1.2, 1.3]], [0.3, 0.5]),
+        "cases": ([[1.5, 1.6], [2.5, 2.6]], [0.3, 0.5]),
+        "deaths": ([[0.7 + 2 / 30, 0.8 + 2 / 30], [1.2, 1.3]], [0.3, 0.5]),
+    },
+}
+# Uncensored Normal scores of the fixture, recorded before baselines used the
+# TargetScorer: model -> target -> (mae, rmse, r2, crps, nll, coverage_80,
+# interval_width_80). Point baselines have no predictive distribution.
+_NAN = float("nan")
+_CHARACTERIZED_SCORES = {
+    "last_observed": {
+        "cases": (0.75, 0.790569, -1.0, _NAN, _NAN, _NAN, _NAN),
+        "deaths": (0.15, 0.158114, 0.411764, _NAN, _NAN, _NAN, _NAN),
+        "hospitalizations": (0.75, 0.790569, -1.0, _NAN, _NAN, _NAN, _NAN),
+        "wastewater": (0.15, 0.158114, 0.411764, _NAN, _NAN, _NAN, _NAN),
+    },
+    "var": {
+        "cases": (1.75, 1.837117, -9.8, _NAN, _NAN, _NAN, _NAN),
+        "deaths": (0.525, 0.634429, -8.470588, _NAN, _NAN, _NAN, _NAN),
+        "hospitalizations": (3.25, 3.297726, -33.8, _NAN, _NAN, _NAN, _NAN),
+        "wastewater": (0.45, 0.502494, -4.941177, _NAN, _NAN, _NAN, _NAN),
+    },
+    "sarimax_normal": {
+        "cases": (1.2, 1.216553, -3.736, 0.974738, 4.708156, 0.0, 1.025241),
+        "deaths": (0.316667, 0.317105, -1.366014, 0.193505, 0.350255, 1.0, 1.025241),
+        "hospitalizations": (1.7, 1.711724, -8.376, 1.474333, 9.830379, 0.0, 1.025241),
+        "wastewater": (
+            0.333333,
+            0.334996,
+            -1.640523,
+            0.204108,
+            0.394329,
+            1.0,
+            1.025241,
+        ),
+    },
+}
+
+
+def test_baseline_forecasts_match_characterization(monkeypatch) -> None:
+    import evaluation.baseline_eval as baseline_eval
+
+    _patch_characterization_fits(monkeypatch)
+    batch = _make_same_slice_batch()
+    global_medians = dict.fromkeys(_CHARACTERIZED_FORECASTS["var"], 0.0)
+    for model_name, by_target in _CHARACTERIZED_FORECASTS.items():
+        results = baseline_eval._collect_per_target_results(
+            model_name=model_name,
+            batch_data=batch,
+            horizon=2,
+            global_medians=global_medians,
+            seasonal_period=7,
+            temporal_covariates=np.arange(24, dtype=np.float64).reshape(8, 3),
+        )
+        for target_name, (locations, scale) in by_target.items():
+            forecasts = results[target_name]
+            np.testing.assert_allclose(
+                np.stack([forecast.predictions for forecast in forecasts]),
+                np.asarray(locations),
+                rtol=0,
+                atol=1e-6,
+            )
+            for forecast in forecasts:
+                if scale is None:
+                    assert forecast.prediction_scale is None
+                else:
+                    np.testing.assert_allclose(
+                        forecast.prediction_scale, scale, rtol=0, atol=1e-6
+                    )
+
+
+def test_baseline_scores_match_characterization(tmp_path: Path, monkeypatch) -> None:
+    import evaluation.baseline_eval as baseline_eval
+
+    _patch_characterization_fits(monkeypatch)
+    loader = _SameSliceLoader([_make_same_slice_batch()])
+    monkeypatch.setattr(
+        baseline_eval, "build_loader_from_config", lambda **kwargs: (loader, None)
+    )
+    artifacts = run_same_slice_baseline_evaluation(
+        config=_DummyConfig(input_window_length=3, forecast_horizon=2),
+        output_dir=tmp_path,
+        models=list(_CHARACTERIZED_SCORES),
+        split="test",
+    )
+    aggregate_df = pd.read_csv(artifacts["baseline_aggregate_metrics"])
+    columns = [
+        "mae_mean",
+        "rmse_mean",
+        "r2_mean",
+        "crps_mean",
+        "nll_mean",
+        "coverage_80_mean",
+        "interval_width_80_mean",
+    ]
+    for model_name, by_target in _CHARACTERIZED_SCORES.items():
+        for target_name, expected in by_target.items():
+            row = aggregate_df[
+                (aggregate_df["model"] == model_name)
+                & (aggregate_df["target"] == target_name)
+            ].iloc[0]
+            np.testing.assert_allclose(
+                row[columns].to_numpy(dtype=np.float64),
+                np.asarray(expected),
+                rtol=1e-5,
+                atol=1e-6,
+                equal_nan=True,
+            )
+            assert row["observed_count_mean"] == 4.0
