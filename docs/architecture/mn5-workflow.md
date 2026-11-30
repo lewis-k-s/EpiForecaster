@@ -2,8 +2,7 @@
 
 Status: walk 4, after loop 3 (run plan and flags). Base `cb8e2c8`, branch
 `refactor/snakemake-workflow`.
-Update this file after each refactor in
-`docs/specs/snakemake-workflow-refactor.md`.
+Update this file after each workflow refactor.
 
 Vocabulary: domain terms come from `GLOSSARY.md`. Design terms (module,
 interface, depth, seam, adapter, leverage, locality) come from the
