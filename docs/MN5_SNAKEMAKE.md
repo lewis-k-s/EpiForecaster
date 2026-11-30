@@ -213,7 +213,7 @@ store into `EpiForecaster-DVC/storage`, and preprocessing reads
 `real_with_id_v2.zarr.zip.dvc` pointer. After review, copy it to `data/processed/`
 and repoint the consuming templates and `data.dataset_path` (see the template
 header). The production config, the standing templates in `workflow/config/`
-and the campaigns `ablation_default_v2`, `ablation_smoke_v1` and `transfer_v2`
+and the campaigns `ablation_default_v2` and `ablation_smoke_v1`
 use `real_with_id_v2` with `configs/crossval/representative_10fold_pop3000.json`.
 
 `mn5_train.yaml` pins `workflow.target: train`, so its default terminal artifact
@@ -271,35 +271,12 @@ in memory; the workflow never generates per-run YAML files. A campaign with fold
 indices must declare an existing persisted split manifest, and undeclared
 resolved-config drift fails before a worker starts training.
 
-`configs/campaigns/region_coverage_v1.yaml` (run with
-`workflow/config/mn5_region_coverage.yaml`) compares training populations on the
-population-floor dataset `real_with_id_v2` and its extended manifest
-`representative_10fold_pop3000.json`. The baseline sets
-`training.crossval_region_set: base`, so it trains and selects on the 161 former
-targets; the candidate trains on all 280. Both score every region of each fold,
-so the primary endpoint has identical support, and the manifest region sets give
-the paired effect on the former targets (`base`), the added targets, and each
-population bin.
-
-`configs/campaigns/scale_floor_v1.yaml` (run with
-`workflow/config/mn5_scale_floor.yaml`) varies
-`model.observation_heads.distribution_scale_floor` (0.001, 0.05, 0.1, 0.2) on
-the same 280 targets. The Normal likelihood is unbounded on an observed zero
-when the anchored location sits on the zero clamp, so the floor is the only
-bound on the reward of a collapsed scale; the campaign measures what a larger
-floor costs in WIS and removes from the NLL tail.
-`configs/campaigns/scale_floor_v2.yaml` (`workflow/config/mn5_scale_floor_v2.yaml`)
-keeps the constant 0.05 floor on every head and varies
-`count_step_scale_floor_cases` (0, 0.05, 0.1, 0.2), the cases floor as a fraction
-of one count in the target municipality. The production config adopts the
-constant 0.05 floor with a cases fraction of 0.2; the three campaigns that ran
-before pin their own floors in `fixed_overrides`.
-`configs/campaigns/censored_likelihood_v1.yaml`
-(`workflow/config/mn5_censored_likelihood.yaml`) compares the former production
-Normal NLL with the zero-clipped WIS objective and with
-`model.observation_heads.censored_location`, under both objectives. The
-production config adopts the clipped WIS with the censored location; the four
-campaigns above pin the Normal NLL they ran with in `fixed_overrides`.
+An executed campaign leaves the repository with its launcher template. Its run
+root keeps the campaign, the hydrated configs and the results. The production
+config names the campaign and run that chose each setting. The campaigns
+`region_coverage_v1`, `scale_floor_v1`, `scale_floor_v2`,
+`censored_likelihood_v1`, `integration_dev_v2` and `transfer_v2` are at the tag
+`archive/study-prereqs-campaigns`.
 
 Fine-tuning conditions declare their pretrained sources once, in a top-level
 `init_checkpoints` mapping of name to absolute GPFS path, and reference one by
