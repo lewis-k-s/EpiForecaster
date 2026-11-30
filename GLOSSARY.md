@@ -260,6 +260,10 @@ A run whose workflow kind is `train`; it holds one training.
 **Stage**:
 One step of a run's workflow.
 
+**Step**:
+One Slurm step in a run's allocation that runs a stage, or one part of a stage, in the container.
+_Avoid_: job, task
+
 **Execution**:
 One Slurm allocation's pass over a run.
 _Avoid_: execution attempt, attempt (alone), job
