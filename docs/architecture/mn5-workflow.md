@@ -1,6 +1,7 @@
 # MN5 workflow architecture
 
-Status: walk 1 (base `cb8e2c8`, branch `refactor/snakemake-workflow`).
+Status: walk 2, after loop 1 (step builder). Base `cb8e2c8`, branch
+`refactor/snakemake-workflow`.
 Update this file after each refactor in
 `docs/specs/snakemake-workflow-refactor.md`.
 
@@ -30,8 +31,10 @@ projected net deletion was too small.
    starts Snakemake in the SIF with `executor: local` and the host `srun`
    bound in.
 4. The `Snakefile` works out the paths of the workflow kind in one `if/elif`
-   on `workflow.kind` and includes the rule files. Each scientific rule is one
-   shell string:
+   on `workflow.kind`, makes one `StepBuilder` (`workflow/steps.py`) bound to
+   the run, and includes the rule files. Each scientific rule asks the step
+   builder for one named step shape: `gpu_step`, `cpu_step`, `dvc_step` or
+   `worker_launch`. The builder makes the shell string
    `srun … mn5_container_exec.sh … -- python -m scripts.workflow.run_support <command>`.
 5. `mn5_container_exec.sh` sets up scratch, binds and the node input cache
    (`node_input_cache.sh`, `parallel_copy.py`). Study rules go through
@@ -49,7 +52,8 @@ projected net deletion was too small.
 | `config.yaml` | `run_config render` | Snakefile, `run_support` |
 | `dispatch.tsv` | `run_config` (Python) | `remote_run.sh` (Bash) |
 | `/workspace/run`, `/workspace/source` | Snakefile | container steps |
-| `run_support` CLI | rule shell strings | stage bodies |
+| step builder | rule files | `srun`, `mn5_container_exec.sh`, `launch_parallel_workers.sh` |
+| `run_support` CLI | step commands | stage bodies |
 | worker receipt and exit 75 | worker | launcher, coordinator |
 | execution | `sbatch` adapter, `attach` adapter | coordinator |
 
@@ -58,12 +62,15 @@ projected net deletion was too small.
 - `pinned_inputs.py`: pinned inputs (PR #17).
 - `dvc_workspace.py`: DVC pull and push (PR #18).
 - `attempts.py`: stage attempts.
+- `workflow/steps.py`: step commands (loop 1). The golden test
+  `tests/test_workflow_step_golden.py` locks every step command of 14 run
+  cases; `UPDATE_WORKFLOW_GOLDEN=1` regenerates it when a change is intended.
 
 ## Deepening candidates (walk 1)
 
 | # | Candidate | Strength | Est. lines | MN5 risk |
 |---|---|---|---|---|
-| 1 | Step builder: one module that builds a rule's step command from the run | Strong | −170 | none if step strings stay byte-identical |
+| 1 | ~~Step builder~~ done in loop 1: −195 production lines, golden identical | Done | −195 | none |
 | 2 | Run plan: the path layout and kind table of a run, read by the Snakefile and `run_support` | Strong | −80 | low |
 | 3 | Derived allocation and lean templates | Strong | −340 | none if rendered configs stay equal |
 | 4 | Promote flags in place of public targets; one promotion module | Strong (flags), Worth exploring (module) | −150 | medium-low |
@@ -75,6 +82,23 @@ projected net deletion was too small.
 Naming drift: the shell scripts call an execution an "attempt"
 (`new_attempt`, `.state/executions/<attempt-id>`), which collides with a stage
 attempt. Code uses "publish" for promotion.
+
+## Walk 2 notes (after loop 1)
+
+- Rule files are now short: the remaining width of a rule is its inputs and
+  outputs, which are the path copies of candidate 2.
+- `crossval_fold_command` in the Snakefile still switches on a stage string
+  to pick the `run_support` command. The run plan of candidate 2 can own it.
+- `dependency_command` still builds a host Python command by hand. It belongs
+  to candidate 5 (one source contract per run).
+- `workflow/common.py` now holds only the source inventory and fingerprint
+  helpers, which candidate 2 or 5 absorbs.
+- The golden test imports private helpers from
+  `tests/test_workflow_support.py`. Move them to a shared test module when
+  a third test file needs them.
+- The ranking does not change. Loop 2 (candidate 3) is still the best next
+  value: it does not depend on the rule files, and its proof is a parsed
+  render comparison over every template.
 
 ## Refactor order
 

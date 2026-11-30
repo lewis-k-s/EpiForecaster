@@ -132,7 +132,7 @@ class StepBuilder:
         cpus: int,
         stage_data: bool = False,
         nv: bool = False,
-        dvc_mode: str | None = None,
+        dvc_mode: Literal["pull", "push"] | None = None,
         promotion_root: str | None = None,
         input_paths: tuple[str, ...] = (),
     ) -> str:
