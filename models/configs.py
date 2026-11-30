@@ -7,6 +7,8 @@ from typing import Any, cast
 import yaml
 from omegaconf import MISSING, DictConfig, OmegaConf
 
+from utils.targets import TARGETS, TARGETS_BY_NAME
+
 GNN_TYPES = ["gcn", "gat"]
 GRAPH_ADJACENCY_SOURCES = ["mobility", "spatial_knn", "spatial_queen"]
 OBSOLETE_MOBILITY_DATA_FIELDS = {
@@ -16,12 +18,6 @@ OBSOLETE_MOBILITY_DATA_FIELDS = {
 }
 FORECASTER_HEAD_TYPES = ["transformer"]
 POSITIONAL_ENCODING_TYPES = ["sinusoidal", "learned"]
-TARGET_OBSERVATION_CADENCE_DAYS = {
-    "cases": 1,
-    "hospitalizations": 7,
-    "deaths": 1,
-    "wastewater": 7,
-}
 
 
 @dataclass
@@ -936,17 +932,12 @@ class ObservationHeadConfig:
                     f"{name} must be finite and non-negative, got {fraction}"
                 )
 
-        valid_relevant_sources = {
-            "hosp": {"hospitalization_flow", "H"},
-            "ww": {"I", "infection_flow"},
-            "cases": {"I", "infection_flow"},
-            "deaths": {"death_flow", "D"},
-        }
         for head_name, source_name in self.relevant_source_mapping().items():
-            if source_name not in valid_relevant_sources[head_name]:
+            allowed_sources = TARGETS_BY_NAME[head_name].latent_sources
+            if source_name not in allowed_sources:
                 raise ValueError(
                     f"relevant_source_{head_name} must be one of "
-                    f"{sorted(valid_relevant_sources[head_name])}, "
+                    f"{sorted(allowed_sources)}, "
                     f"got {source_name!r}"
                 )
 
@@ -1054,10 +1045,10 @@ class DataConfig:
             raise ValueError(f"window_length must be positive, got {window_length}")
 
         return {
-            target: math.ceil(
-                math.ceil(window_length / cadence_days) * observed_fraction
+            target.canonical_name: math.ceil(
+                math.ceil(window_length / target.cadence_days) * observed_fraction
             )
-            for target, cadence_days in TARGET_OBSERVATION_CADENCE_DAYS.items()
+            for target in TARGETS
         }
 
     def resolve_min_history_observed_map(

@@ -35,6 +35,7 @@ from evaluation.granular_export import (
     write_granular_metadata_sidecar,
 )
 from models.configs import EpiForecasterConfig
+from utils.targets import EVALUATION_TARGETS
 
 logger = logging.getLogger(__name__)
 
@@ -167,34 +168,14 @@ class SameSliceTargetSpec:
 
 
 _SAME_SLICE_TARGET_SPECS = {
-    "hospitalizations": SameSliceTargetSpec(
-        canonical_name="hospitalizations",
-        history_attr="hosp_hist",
-        target_attr="hosp_target",
-        target_mask_attr="hosp_target_mask",
-        prediction_key="pred_hosp",
-    ),
-    "wastewater": SameSliceTargetSpec(
-        canonical_name="wastewater",
-        history_attr="ww_hist",
-        target_attr="ww_target",
-        target_mask_attr="ww_target_mask",
-        prediction_key="pred_ww",
-    ),
-    "cases": SameSliceTargetSpec(
-        canonical_name="cases",
-        history_attr="cases_hist",
-        target_attr="cases_target",
-        target_mask_attr="cases_target_mask",
-        prediction_key="pred_cases",
-    ),
-    "deaths": SameSliceTargetSpec(
-        canonical_name="deaths",
-        history_attr="deaths_hist",
-        target_attr="deaths_target",
-        target_mask_attr="deaths_target_mask",
-        prediction_key="pred_deaths",
-    ),
+    target.canonical_name: SameSliceTargetSpec(
+        canonical_name=target.canonical_name,
+        history_attr=target.history_field,
+        target_attr=target.target_field,
+        target_mask_attr=target.target_mask_field,
+        prediction_key=target.prediction_key,
+    )
+    for target in EVALUATION_TARGETS
 }
 _SAME_SLICE_TARGET_ORDER = list(_SAME_SLICE_TARGET_SPECS)
 
@@ -368,10 +349,10 @@ def _resolve_joint_observation_loss_spec(
 
     return JointObservationLossSpec(
         obs_weight_sum=float(criterion.obs_weight_sum),
-        ww_min_observed=int(criterion.ww_min_observed),
-        hosp_min_observed=int(criterion.hosp_min_observed),
-        cases_min_observed=int(criterion.cases_min_observed),
-        deaths_min_observed=int(criterion.deaths_min_observed),
+        ww_min_observed=criterion.min_horizon_observed["ww"],
+        hosp_min_observed=criterion.min_horizon_observed["hosp"],
+        cases_min_observed=criterion.min_horizon_observed["cases"],
+        deaths_min_observed=criterion.min_horizon_observed["deaths"],
     )
 
 
@@ -683,10 +664,7 @@ def run_baseline_evaluation(
 
 
 _SUPERVISION_KEY_BY_TARGET = {
-    "hospitalizations": "hosp",
-    "wastewater": "ww",
-    "cases": "cases",
-    "deaths": "deaths",
+    target.canonical_name: target.name for target in EVALUATION_TARGETS
 }
 _UNIVARIATE_BASELINE_MODELS = {"exp_smoothing", "last_observed", "sarima"}
 

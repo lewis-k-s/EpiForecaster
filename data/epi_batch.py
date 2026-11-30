@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch_geometric.data import Batch
 from utils.precision_policy import MODEL_PARAM_DTYPE
+from utils.targets import TARGETS
 
 if TYPE_CHECKING:
     from data.epi_dataset import EpiDatasetItem
@@ -194,13 +195,23 @@ def collate_epiforecaster_batch(
     if B == 0:
         return EpiBatch(**{k: None for k in EpiBatch.__dataclass_fields__})  # type: ignore
 
+    def stack(field: str) -> torch.Tensor:
+        return torch.stack([item[field] for item in batch], dim=0)
+
     # 1. Stack standard tensors
-    # Clinical series (3-channel: value, mask, age)
-    hosp_hist = torch.stack([item["hosp_hist"] for item in batch], dim=0)  # (B, L, 3)
-    deaths_hist = torch.stack(
-        [item["deaths_hist"] for item in batch], dim=0
-    )  # (B, L, 3)
-    cases_hist = torch.stack([item["cases_hist"] for item in batch], dim=0)  # (B, L, 3)
+    # Clinical histories are (B, L, 3): value, mask, age. Wastewater is (B, L)
+    # with a separate mask. Targets and masks are log1p per-100k, (B, H).
+    target_fields: dict[str, torch.Tensor] = {
+        "ww_hist_mask": _promote_batch_float_tensor(
+            _replace_non_finite(stack("ww_hist_mask"))
+        )
+    }
+    for target in TARGETS:
+        target_fields[target.history_field] = _promote_batch_float_tensor(
+            _replace_non_finite(stack(target.history_field))
+        )
+        for field in (target.target_field, target.target_mask_field):
+            target_fields[field] = _promote_batch_float_tensor(stack(field))
     bio_node = torch.stack([item["bio_node"] for item in batch], dim=0)
     target_nodes = torch.tensor(
         [item["target_node"] for item in batch], dtype=torch.long
@@ -211,21 +222,6 @@ def collate_epiforecaster_batch(
     population = torch.stack([item["population"] for item in batch], dim=0)
     population = population.to(MODEL_PARAM_DTYPE)
 
-    # Stack joint inference targets (log1p per-100k)
-    ww_hist = torch.stack([item["ww_hist"] for item in batch], dim=0)
-    ww_hist_mask = torch.stack([item["ww_hist_mask"] for item in batch], dim=0)
-    hosp_targets = torch.stack([item["hosp_target"] for item in batch], dim=0)
-    ww_targets = torch.stack([item["ww_target"] for item in batch], dim=0)
-    cases_targets = torch.stack([item["cases_target"] for item in batch], dim=0)
-    deaths_targets = torch.stack([item["deaths_target"] for item in batch], dim=0)
-    hosp_target_masks = torch.stack([item["hosp_target_mask"] for item in batch], dim=0)
-    ww_target_masks = torch.stack([item["ww_target_mask"] for item in batch], dim=0)
-    cases_target_masks = torch.stack(
-        [item["cases_target_mask"] for item in batch], dim=0
-    )
-    deaths_target_masks = torch.stack(
-        [item["deaths_target_mask"] for item in batch], dim=0
-    )
     S_targets = _stack_optional_batch_tensor(batch, "S_target")
     I_targets = _stack_optional_batch_tensor(batch, "I_target")
     H_targets = _stack_optional_batch_tensor(batch, "H_target")
@@ -246,9 +242,6 @@ def collate_epiforecaster_batch(
     # 2. Batch Temporal Graphs (Optimized Manual Batching)
     mob_batch = optimized_collate_graphs(batch)
 
-    hosp_hist = _promote_batch_float_tensor(_replace_non_finite(hosp_hist))
-    deaths_hist = _promote_batch_float_tensor(_replace_non_finite(deaths_hist))
-    cases_hist = _promote_batch_float_tensor(_replace_non_finite(cases_hist))
     bio_node = _promote_batch_float_tensor(_replace_non_finite(bio_node))
     temporal_covariates = _promote_batch_float_tensor(
         _replace_non_finite(temporal_covariates)
@@ -256,16 +249,6 @@ def collate_epiforecaster_batch(
     vaccination_hist = _promote_batch_float_tensor(
         _replace_non_finite(vaccination_hist)
     )
-    ww_hist = _promote_batch_float_tensor(_replace_non_finite(ww_hist))
-    ww_hist_mask = _promote_batch_float_tensor(_replace_non_finite(ww_hist_mask))
-    hosp_targets = _promote_batch_float_tensor(hosp_targets)
-    ww_targets = _promote_batch_float_tensor(ww_targets)
-    cases_targets = _promote_batch_float_tensor(cases_targets)
-    deaths_targets = _promote_batch_float_tensor(deaths_targets)
-    hosp_target_masks = _promote_batch_float_tensor(hosp_target_masks)
-    ww_target_masks = _promote_batch_float_tensor(ww_target_masks)
-    cases_target_masks = _promote_batch_float_tensor(cases_target_masks)
-    deaths_target_masks = _promote_batch_float_tensor(deaths_target_masks)
     if S_targets is not None:
         S_targets = _promote_batch_float_tensor(_replace_non_finite(S_targets))
     if I_targets is not None:
@@ -291,9 +274,7 @@ def collate_epiforecaster_batch(
         )
 
     return EpiBatch(
-        hosp_hist=hosp_hist,
-        deaths_hist=deaths_hist,
-        cases_hist=cases_hist,
+        **target_fields,
         bio_node=bio_node,
         mob_batch=mob_batch,
         population=population,
@@ -307,16 +288,6 @@ def collate_epiforecaster_batch(
         node_labels=[item["node_label"] for item in batch],
         temporal_covariates=temporal_covariates,
         vaccination_hist=vaccination_hist,
-        ww_hist=ww_hist,
-        ww_hist_mask=ww_hist_mask,
-        hosp_target=hosp_targets,
-        ww_target=ww_targets,
-        cases_target=cases_targets,
-        deaths_target=deaths_targets,
-        hosp_target_mask=hosp_target_masks,
-        ww_target_mask=ww_target_masks,
-        cases_target_mask=cases_target_masks,
-        deaths_target_mask=deaths_target_masks,
         S_target=S_targets,
         I_target=I_targets,
         H_target=H_targets,
