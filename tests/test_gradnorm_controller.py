@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
 from evaluation.losses import JointInferenceLoss
-from training.epiforecaster_trainer import EpiForecasterTrainer
-from training.gradnorm import GradNormController
-from training.grad_utils import compute_gradient_norms_and_clip
+from models.configs import JointLossConfig
+from training.grad_utils import (
+    compute_gradient_norms_and_clip,
+    group_parameters_by_component,
+)
+from training.gradnorm import GradNormController, GradNormWeighting
 
 
 def test_gradnorm_weights_positive_and_sum_invariant() -> None:
@@ -113,7 +114,9 @@ class _StepModel(torch.nn.Module):
 class _ToyDelayKernel(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.kernel = torch.nn.Parameter(torch.tensor([0.5, -0.25], dtype=torch.float32))
+        self.kernel = torch.nn.Parameter(
+            torch.tensor([0.5, -0.25], dtype=torch.float32)
+        )
 
 
 class _ToyObservationHead(torch.nn.Module):
@@ -140,52 +143,54 @@ class _ToyGradNormModel(torch.nn.Module):
         self.other_block = torch.nn.Linear(2, 2)
 
 
-def _make_gradnorm_stub_trainer(*, update_every: int) -> EpiForecasterTrainer:
-    trainer = object.__new__(EpiForecasterTrainer)
-    trainer.device = torch.device("cpu")
-    trainer.model = _StepModel()
-    trainer.region_embeddings = None
-    trainer.precision_policy = SimpleNamespace(
-        autocast_dtype=torch.bfloat16,
-        autocast_enabled=False,
+def _make_weighting(*, update_every: int) -> GradNormWeighting:
+    joint = JointLossConfig(
+        observation_loss="mse",
+        adaptive_scheme="gradnorm",
+        gradnorm_warmup_steps=0,
+        gradnorm_update_every=update_every,
+        gradnorm_obs_weight_sum=0.95,
+        gradnorm_ema_decay=0.9,
+        gradnorm_weight_lr=1e-2,
     )
-    trainer.criterion = JointInferenceLoss(
-        obs_weight_sum=0.95,
-        latent_total_weight=0.0,
-    )
-    trainer.gradnorm_controller = GradNormController(
-        warmup_steps=0,
-        update_every=update_every,
-        obs_weight_sum=0.95,
-        ema_decay=0.9,
-    )
-    trainer.gradnorm_optimizer = torch.optim.Adam(
-        trainer.gradnorm_controller.parameters(),
-        lr=1e-2,
-    )
-    trainer._gradnorm_probe = "obs_context"
-    trainer._gradnorm_cached_weights = trainer.gradnorm_controller.weights(
-        torch.tensor([True, True, True, True])
-    ).detach()
-    trainer._gradnorm_last_active_mask = torch.tensor([True, True, True, True])
-    trainer.config = SimpleNamespace(
-        training=SimpleNamespace(gradient_clip_value=5.0),
-    )
-    return trainer
+    return GradNormWeighting(joint, torch.device("cpu"))
 
 
-def test_gradient_norm_group_init_assigns_observation_heads() -> None:
-    trainer = object.__new__(EpiForecasterTrainer)
-    trainer.model = _ToyGradNormModel()
+def _make_criterion() -> JointInferenceLoss:
+    return JointInferenceLoss(obs_weight_sum=0.95, latent_total_weight=0.0)
 
-    EpiForecasterTrainer._init_gradient_norm_groups(trainer)
 
-    name_by_id = {id(param): name for name, param in trainer.model.named_parameters()}
+def _forward_fn(
+    model: torch.nn.Module,
+    criterion: JointInferenceLoss,
+    forward_batch=None,  # noqa: ANN001
+):  # noqa: ANN202
+    """Return the zero-argument forward that ``GradNormWeighting.update`` calls."""
+    forward_batch = forward_batch or model.forward_batch
+
+    def forward():  # noqa: ANN202
+        outputs, targets = forward_batch(batch_data={})
+        return outputs, criterion.compute_components_train(outputs, targets, {})
+
+    return forward
+
+
+def test_group_parameters_by_component_assigns_observation_heads() -> None:
+    model = _ToyGradNormModel()
+
+    groups, probe_names = group_parameters_by_component(model)
+
+    name_by_id = {id(param): name for name, param in model.named_parameters()}
     grouped_names = {
         group: [name_by_id[id(param)] for param in params]
-        for group, params in trainer._grad_norm_groups.items()
+        for group, params in groups.items()
     }
 
+    assert probe_names == [
+        "backbone.beta_projection.weight",
+        "backbone.beta_projection.bias",
+    ]
+    assert grouped_names["sird"] == probe_names
     assert grouped_names["observation_head_ww"] == [
         "ww_head.scale",
         "ww_head.alpha",
@@ -216,9 +221,8 @@ def test_gradient_norm_group_init_assigns_observation_heads() -> None:
 
 
 def test_compute_gradient_norms_logs_distinct_observation_heads() -> None:
-    trainer = object.__new__(EpiForecasterTrainer)
-    trainer.model = _ToyGradNormModel()
-    EpiForecasterTrainer._init_gradient_norm_groups(trainer)
+    model = _ToyGradNormModel()
+    groups, _ = group_parameters_by_component(model)
 
     grad_scales = {
         "mobility_gnn": 1.5,
@@ -230,14 +234,14 @@ def test_compute_gradient_norms_logs_distinct_observation_heads() -> None:
         "observation_head_cases": 6.0,
         "observation_head_deaths": 7.0,
     }
-    for group_name, params in trainer._grad_norm_groups.items():
+    for group_name, params in groups.items():
         fill_value = grad_scales[group_name]
         for param in params:
             param.grad = torch.full_like(param, fill_value)
 
     _, norms = compute_gradient_norms_and_clip(
-        grad_norm_groups=trainer._grad_norm_groups,
-        model=trainer.model,
+        grad_norm_groups=groups,
+        model=model,
         device=torch.device("cpu"),
         step=0,
         frequency=1,
@@ -245,7 +249,7 @@ def test_compute_gradient_norms_logs_distinct_observation_heads() -> None:
     )
 
     expected = {}
-    for group_name, params in trainer._grad_norm_groups.items():
+    for group_name, params in groups.items():
         sq_sum = sum(float(param.grad.pow(2).sum().item()) for param in params)
         expected[group_name] = sq_sum**0.5
 
@@ -269,67 +273,71 @@ def test_compute_gradient_norms_logs_distinct_observation_heads() -> None:
     assert norms["gradnorm_obs_cases"] != norms["gradnorm_obs_deaths"]
 
 
-def test_trainer_adaptive_step_and_sidecar_updates_weights() -> None:
-    trainer = _make_gradnorm_stub_trainer(update_every=1)
-    trainer.global_step = 0
+def test_weighted_loss_and_sidecar_update_weights() -> None:
+    model = _StepModel()
+    criterion = _make_criterion()
+    weighting = _make_weighting(update_every=1)
 
-    initial = trainer.gradnorm_controller.log_weights.detach().clone()
-    loss = EpiForecasterTrainer._training_step_impl_adaptive(
-        trainer,
-        {},
-        trainer._gradnorm_cached_weights,
-    )
+    initial = weighting.controller.log_weights.detach().clone()
+    outputs, components = _forward_fn(model, criterion)()
+    loss = criterion.compose_total_loss(
+        components=components,
+        obs_active_mask=components["obs_active_mask"].bool(),
+        obs_weights=weighting.weights,
+    )["total"]
+    loss.backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(
-        trainer.model.parameters(),
-        max_norm=trainer.config.training.gradient_clip_value,
-        foreach=True,
+        model.parameters(), max_norm=5.0, foreach=True
     )
 
     assert torch.isfinite(loss)
     assert torch.isfinite(grad_norm)
+    assert torch.isclose(weighting.weights.sum(), torch.tensor(0.95), atol=1e-6)
 
-    trainer.model.zero_grad(set_to_none=True)
-    sidecar = EpiForecasterTrainer._gradnorm_sidecar_update(trainer, {})
+    model.zero_grad(set_to_none=True)
+    sidecar = weighting.update(0, _forward_fn(model, criterion), model)
     assert sidecar["gradnorm_sidecar_ran"] > 0
     for task in GradNormController.task_names:
         assert torch.isfinite(sidecar[f"gradnorm_w_{task}"])
         assert torch.isfinite(sidecar[f"gradnorm_task_norm_{task}"])
         assert torch.isfinite(sidecar[f"gradnorm_target_norm_{task}"])
         assert torch.isfinite(sidecar[f"gradnorm_rate_{task}"])
-    assert not torch.allclose(
-        trainer.gradnorm_controller.log_weights.detach(),
-        initial,
-    )
+    assert not torch.allclose(weighting.controller.log_weights.detach(), initial)
+    assert weighting.status_line(sidecar).startswith("GN sidecar=1")
 
 
 def test_gradnorm_sidecar_respects_update_cadence() -> None:
-    trainer = _make_gradnorm_stub_trainer(update_every=16)
-    trainer.global_step = 3
-    initial = trainer.gradnorm_controller.log_weights.detach().clone()
+    model = _StepModel()
+    weighting = _make_weighting(update_every=16)
+    initial = weighting.controller.log_weights.detach().clone()
 
-    sidecar = EpiForecasterTrainer._gradnorm_sidecar_update(trainer, {})
+    def forward():  # noqa: ANN202
+        raise AssertionError("forward must not run off the update cadence")
+
+    sidecar = weighting.update(3, forward, model)
 
     # Current controller state remains observable even when the sidecar does not run.
     assert sidecar.get("gradnorm_sidecar_ran", 0) == 0
     assert all(
         f"gradnorm_w_{task}" in sidecar for task in GradNormController.task_names
     )
-    assert torch.allclose(trainer.gradnorm_controller.log_weights.detach(), initial)
+    assert torch.allclose(weighting.controller.log_weights.detach(), initial)
+    assert weighting.status_line(sidecar) == ""
 
 
 def test_gradnorm_sidecar_keeps_model_grads_cleared() -> None:
-    trainer = _make_gradnorm_stub_trainer(update_every=1)
-    trainer.global_step = 0
+    model = _StepModel()
+    weighting = _make_weighting(update_every=1)
 
-    _ = EpiForecasterTrainer._gradnorm_sidecar_update(trainer, {})
+    _ = weighting.update(0, _forward_fn(model, _make_criterion()), model)
 
-    for param in trainer.model.parameters():
+    for param in model.parameters():
         assert param.grad is None
 
 
 def test_gradnorm_sidecar_keeps_global_cached_weights_when_head_inactive() -> None:
-    trainer = _make_gradnorm_stub_trainer(update_every=1)
-    trainer.global_step = 0
+    model = _StepModel()
+    weighting = _make_weighting(update_every=1)
 
     def forward_batch_with_missing_ww(  # noqa: ANN001
         *,
@@ -337,34 +345,34 @@ def test_gradnorm_sidecar_keeps_global_cached_weights_when_head_inactive() -> No
         region_embeddings=None,
         **kwargs,
     ):
-        s = trainer.model.shared
-        obs_context = torch.stack([s, s * 2.0]).reshape(1, 1, 2)
-        c0 = obs_context[..., 0].reshape(())
-        c1 = obs_context[..., 1].reshape(())
-        model_outputs = {
-            "pred_ww": torch.stack([c0, c0 + 0.1]).reshape(1, 2),
-            "pred_hosp": torch.stack([c1 + 0.2, c1 + 0.4]).reshape(1, 2),
-            "pred_cases": torch.stack([c0 + 0.3, c0 + 0.7]).reshape(1, 2),
-            "pred_deaths": torch.stack([c1 + 0.5]).reshape(1, 1),
-            "physics_residual": torch.stack([s * 0.1]).reshape(1, 1),
-            "obs_context": obs_context,
-        }
-        targets = {
-            "ww": torch.tensor([[0.1]], dtype=torch.float32),
-            "hosp": torch.tensor([[0.2]], dtype=torch.float32),
-            "cases": torch.tensor([[0.3]], dtype=torch.float32),
-            "deaths": torch.tensor([[0.4]], dtype=torch.float32),
-            "ww_mask": torch.zeros((1, 1), dtype=torch.float32),
-            "hosp_mask": torch.ones((1, 1), dtype=torch.float32),
-            "cases_mask": torch.ones((1, 1), dtype=torch.float32),
-            "deaths_mask": torch.ones((1, 1), dtype=torch.float32),
-        }
-        return model_outputs, targets
+        outputs, targets = model.forward_batch(batch_data=batch_data)
+        targets["ww_mask"] = torch.zeros((1, 1), dtype=torch.float32)
+        return outputs, targets
 
-    trainer.model.forward_batch = forward_batch_with_missing_ww  # type: ignore[method-assign]
-
-    sidecar = EpiForecasterTrainer._gradnorm_sidecar_update(trainer, {})
+    sidecar = weighting.update(
+        0,
+        _forward_fn(model, _make_criterion(), forward_batch_with_missing_ww),
+        model,
+    )
 
     assert sidecar["gradnorm_sidecar_ran"] > 0
-    assert trainer._gradnorm_last_active_mask.tolist() == [False, True, True, True]
-    assert trainer._gradnorm_cached_weights[0] > 0
+    assert weighting.last_active_mask.tolist() == [False, True, True, True]
+    assert weighting.weights[0] > 0
+
+
+def test_gradnorm_weighting_checkpoint_roundtrip() -> None:
+    model = _StepModel()
+    weighting = _make_weighting(update_every=1)
+    weighting.update(0, _forward_fn(model, _make_criterion()), model)
+
+    clone = _make_weighting(update_every=1)
+    clone.restore(weighting.checkpoint_fields())
+
+    assert torch.allclose(
+        clone.controller.log_weights.detach(),
+        weighting.controller.log_weights.detach(),
+    )
+    assert torch.allclose(clone.weights, weighting.weights)
+    assert clone.optimizer.state_dict()["state"].keys() == (
+        weighting.optimizer.state_dict()["state"].keys()
+    )

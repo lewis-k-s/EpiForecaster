@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import torch
 
-from utils.log_keys import OBSERVATION_HEADS, build_gradnorm_obs_key
+from utils.log_keys import (
+    OBSERVATION_HEADS,
+    build_gradnorm_obs_key,
+    infer_observation_head_from_name,
+)
 
 
 def should_log_gradnorm_components(step: int, frequency: int) -> bool:
@@ -80,3 +84,50 @@ def compute_gradient_norms_and_clip(
         }
 
     return global_norm, norms_dict
+
+
+_SIRD_PROJECTIONS = (
+    "beta_projection",
+    "gamma_projection",
+    "mortality_projection",
+    "hospitalization_projection",
+    "hospital_recovery_projection",
+    "hospital_mortality_projection",
+    "initial_states_projection",
+)
+
+
+def group_parameters_by_component(
+    model: torch.nn.Module,
+) -> tuple[dict[str, list[torch.nn.Parameter]], list[str]]:
+    """Group trainable parameters by model component, once per training.
+
+    Returns the groups and the names of the SIRHD rate and initial-state
+    parameters that the latent gradient probe reads. ``torch.compile``
+    prefixes names with ``_orig_mod.``; the probe names drop the prefix so
+    their identity is stable.
+    """
+    groups: dict[str, list[torch.nn.Parameter]] = {
+        "mobility_gnn": [],
+        "sird": [],
+        "backbone": [],
+        "other": [],
+        **{f"observation_head_{head}": [] for head in OBSERVATION_HEADS},
+    }
+    probe_names: list[str] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        head = infer_observation_head_from_name(name)
+        if "mobility_gnn" in name:
+            groups["mobility_gnn"].append(param)
+        elif any(projection in name for projection in _SIRD_PROJECTIONS):
+            groups["sird"].append(param)
+            probe_names.append(name.replace("_orig_mod.", ""))
+        elif head is not None:
+            groups[f"observation_head_{head}"].append(param)
+        elif "backbone" in name:
+            groups["backbone"].append(param)
+        else:
+            groups["other"].append(param)
+    return groups, probe_names

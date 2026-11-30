@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -13,6 +12,12 @@ from evaluation.aggregate_export import (
     build_main_model_target_aggregate,
     write_evaluation_summary,
     write_main_model_aggregate_csvs,
+)
+from models.configs import OutputConfig, TrainingParams
+from tests.dataset_test_helpers import (
+    make_epi_config,
+    make_tiny_epi_dataset,
+    write_zarr_dataset,
 )
 from training.epiforecaster_trainer import EpiForecasterTrainer
 
@@ -207,115 +212,49 @@ def test_write_main_model_aggregate_csvs_writes_expected_paths(tmp_path: Path) -
 
 
 @pytest.mark.epiforecaster
-def test_run_calls_main_model_aggregate_writer_for_val_and_test(tmp_path: Path) -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer._status = lambda *_args, **_kwargs: None
-    trainer.config = SimpleNamespace(
-        output=SimpleNamespace(
-            experiment_name="exp",
-            save_checkpoints=True,
-            save_best_only=False,
-            checkpoint_frequency=1,
-            write_granular_eval=False,
-        ),
-        training=SimpleNamespace(
-            profiler=SimpleNamespace(enabled=False, profile_epochs=[]),
-            max_batches=None,
-            epochs=1,
-            selection_metric="auto",
-            retain_best_crps_checkpoint=False,
-            selection_required_heads=["ww", "hosp", "cases", "deaths"],
-            early_stopping_patience=None,
-            plot_forecasts=False,
-            run_final_evaluation=True,
-        ),
+def test_run_writes_aggregates_and_summary_for_val_and_test(tmp_path: Path) -> None:
+    dataset_path = tmp_path / "tiny.zarr"
+    write_zarr_dataset(make_tiny_epi_dataset(periods=16, num_nodes=8), dataset_path)
+    config = make_epi_config(dataset_path)
+    config.training = TrainingParams(
+        epochs=1,
+        batch_size=8,
+        device="cpu",
+        enable_mixed_precision=False,
+        num_workers=0,
+        val_workers=0,
+        test_workers=0,
+        persistent_workers=False,
+        prefetch_factor=None,
+        plot_forecasts=False,
+        early_stopping_patience=None,
+        run_final_evaluation=True,
     )
-    trainer.experiment_dir = tmp_path
-    trainer.wandb_run = None
-    trainer.nan_loss_triggered = False
-    trainer.current_epoch = 0
-    trainer.best_val_loss = float("inf")
-    trainer.patience_counter = 0
-    trainer.trial = None
-    trainer.pruning_start_epoch = 10
-    trainer.scheduler = None
-    trainer.criterion = SimpleNamespace(observation_loss="mse")
-    trainer.val_loader = object()
-    trainer.test_loader = object()
-    trainer.metric_artifacts = {}
-    trainer.model = torch.nn.Linear(1, 1)
-    trainer.device = torch.device("cpu")
-    trainer.best_val_selection_score = float("inf")
-    trainer.best_val_selection_metric = "mean_target_mae"
-    trainer.best_val_joint_loss = float("inf")
-    trainer.best_val_series_metrics = {}
-    trainer.cleanup_dataloaders = lambda: None
-    trainer._train_epoch = lambda: 0.0
-    trainer._save_checkpoint = lambda *args, **kwargs: None
-    trainer._load_best_model_for_final_evaluation = lambda: tmp_path / "best_model.pt"
-    trainer._log_epoch = lambda **_kwargs: None
-    trainer._evaluate_split = lambda *_args, **_kwargs: (
-        0.5,
-        {"mae": 1.0, "rmse": 2.0, "r2": 0.2},
-        {},
-    )
-    trainer.test_epoch = lambda **_kwargs: (
-        0.6,
-        {
-            "mae": 1.1,
-            "rmse": 2.1,
-            "r2": 0.3,
-            "latent_plausibility_i_collapse_fraction": 0.25,
-            "latent_info_hosp_r2_lat_obs": float("nan"),
-        },
-        {},
+    config.output = OutputConfig(
+        log_dir=str(tmp_path / "training"),
+        experiment_name="exp",
+        wandb_mode="disabled",
     )
 
-    called_splits: list[str] = []
+    results = EpiForecasterTrainer(config, model_id="model").run()
 
-    def _fake_writer(
-        split_name: str, eval_metrics: dict[str, float]
-    ) -> dict[str, Path]:
-        del eval_metrics
-        split_key = split_name.lower()
-        called_splits.append(split_key)
-        target_path = tmp_path / f"{split_key}_main_model_aggregate_metrics.csv"
-        joint_path = tmp_path / f"{split_key}_main_model_joint_loss_aggregate.csv"
-        trainer.metric_artifacts[f"{split_key}_main_model_aggregate_metrics"] = (
-            target_path
-        )
-        trainer.metric_artifacts[f"{split_key}_main_model_joint_loss_aggregate"] = (
-            joint_path
-        )
-        return {
-            f"{split_key}_main_model_aggregate_metrics": target_path,
-            f"{split_key}_main_model_joint_loss_aggregate": joint_path,
-        }
-
-    trainer._write_main_model_aggregate_csvs = _fake_writer
-
-    results = EpiForecasterTrainer.run(trainer)
-    assert called_splits == ["val", "test"]
-    assert "metric_artifacts" in results
-    assert set(results["metric_artifacts"].keys()) == {
+    run_dir = tmp_path / "training/exp/model"
+    artifacts = results["metric_artifacts"]
+    assert set(artifacts) == {
         "val_main_model_aggregate_metrics",
         "val_main_model_joint_loss_aggregate",
         "test_main_model_aggregate_metrics",
         "test_main_model_joint_loss_aggregate",
         "test_summary",
     }
+    assert all(Path(path).is_file() for path in artifacts.values())
     # Run-level indicators reach disk only through the test summary.
-    summary = json.loads((tmp_path / "test_summary.json").read_text())
+    summary = json.loads((run_dir / "test_summary.json").read_text())
     assert summary["split"] == "test"
-    assert summary["eval_loss"] == 0.6
-    assert summary["checkpoint"] == str((tmp_path / "best_model.pt").resolve())
-    assert summary["metrics"] == {
-        "mae": 1.1,
-        "rmse": 2.1,
-        "r2": 0.3,
-        "latent_plausibility_i_collapse_fraction": 0.25,
-        "latent_info_hosp_r2_lat_obs": None,
-    }
+    assert summary["checkpoint"] == str(
+        (run_dir / "checkpoints/best_model.pt").resolve()
+    )
+    assert "latent_plausibility_i_collapse_fraction" in summary["metrics"]
 
 
 def test_write_evaluation_summary_converts_tensor_and_non_finite_metrics(

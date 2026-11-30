@@ -1,7 +1,7 @@
 """Focused tests for the observation-residual log-location budget schedule.
 
 Covers configuration validation/resolution, head-level bound enforcement,
-model propagation, trainer checkpoint/resume contracts, and evaluation
+model propagation, checkpoint resume contracts, and evaluation
 restoration.
 """
 
@@ -26,6 +26,7 @@ from models.observation_heads import (
     ClinicalObservationHead,
     WastewaterObservationHead,
 )
+from training.checkpoints import check_checkpoint_contract
 
 pytestmark = pytest.mark.epiforecaster
 
@@ -399,62 +400,25 @@ class TestModelPropagation:
 
 
 class TestTrainerScheduleContract:
-    """Trainer epoch application and checkpoint schedule match."""
+    """Checkpoint schedule match on resume."""
 
-    def _trainer_stub(self, enabled: bool, phases=None):
-        from training.epiforecaster_trainer import EpiForecasterTrainer
-
+    @staticmethod
+    def _check(checkpoint: dict[str, Any], enabled: bool, phases=None) -> None:
         schedule = ResidualScheduleConfig(enabled=enabled, schedule=phases or [])
-        trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-        # Bypass the full constructor: only the schedule plumbing is under test.
-        object.__setattr__(
-            trainer,
-            "config",
-            SimpleNamespace(training=SimpleNamespace(residual_schedule=schedule)),
+        config = SimpleNamespace(
+            training=SimpleNamespace(
+                residual_schedule=schedule, selection_metric="auto"
+            )
         )
-        calls: list[float | None] = []
-        object.__setattr__(
-            trainer,
-            "_uncompiled_model",
-            SimpleNamespace(
-                set_observation_residual_max_log_location_fraction=calls.append
-            ),
+        check_checkpoint_contract(
+            checkpoint,
+            config,  # type: ignore[arg-type]
+            None,
+            resume=True,
         )
-        return trainer, calls
-
-    def test_disabled_schedule_applies_unbounded_once(self):
-        trainer, calls = self._trainer_stub(enabled=False)
-        trainer._apply_residual_schedule_for_epoch(0)
-        assert calls == [None]
-        assert trainer._active_residual_schedule_state == {
-            "enabled": False,
-            "phase_index": None,
-            "phase_start_epoch": None,
-            "phase_end_epoch": None,
-            "effective_max_log_location_fraction": None,
-        }
-
-    def test_enabled_schedule_follows_epochs(self):
-        phases = [
-            ResidualSchedulePhaseConfig(0, 1, 0.0),
-            ResidualSchedulePhaseConfig(1, 3, 0.1),
-        ]
-        trainer, calls = self._trainer_stub(enabled=True, phases=phases)
-        trainer._apply_residual_schedule_for_epoch(0)
-        assert calls[-1] == 0.0
-        state = trainer._active_residual_schedule_state
-        assert state is not None
-        assert state["phase_index"] == 0
-        trainer._apply_residual_schedule_for_epoch(2)
-        assert calls[-1] == 0.1
-        state = trainer._active_residual_schedule_state
-        assert state is not None
-        assert state["phase_index"] == 1
-        assert len(calls) == 2
 
     def test_resume_rejects_schedule_change(self):
         phases = [ResidualSchedulePhaseConfig(0, 2, 0.1)]
-        trainer, _ = self._trainer_stub(enabled=True, phases=phases)
         checkpoint = {
             "epoch": 0,
             "config": {
@@ -480,14 +444,13 @@ class TestTrainerScheduleContract:
             },
         }
         with pytest.raises(ValueError, match="does not match"):
-            trainer._validate_checkpoint_residual_schedule_state(checkpoint)
+            self._check(checkpoint, enabled=True, phases=phases)
 
     def test_resume_accepts_consistent_enabled_checkpoint(self):
         phases = [
             ResidualSchedulePhaseConfig(0, 1, 0.0),
             ResidualSchedulePhaseConfig(1, 3, 0.1),
         ]
-        trainer, _ = self._trainer_stub(enabled=True, phases=phases)
         checkpoint = {
             "epoch": 0,
             "config": {
@@ -517,13 +480,17 @@ class TestTrainerScheduleContract:
                 "effective_max_log_location_fraction": 0.0,
             },
         }
-        trainer._validate_checkpoint_residual_schedule_state(checkpoint)
+        self._check(checkpoint, enabled=True, phases=phases)
 
     def test_legacy_disabled_checkpoint_resumes_into_disabled_schedule(self):
-        trainer, _ = self._trainer_stub(enabled=False)
-        trainer._validate_checkpoint_residual_schedule_state(
-            {"epoch": 5, "model_state_dict": {}}
-        )
+        self._check({"epoch": 5, "model_state_dict": {}}, enabled=False)
+
+    def test_legacy_checkpoint_cannot_resume_into_enabled_schedule(self):
+        phases = [ResidualSchedulePhaseConfig(0, 2, 0.1)]
+        with pytest.raises(ValueError, match="disabled residual schedule"):
+            self._check(
+                {"epoch": 5, "model_state_dict": {}}, enabled=True, phases=phases
+            )
 
 
 class TestEvaluationLoaderBudgetRestore:

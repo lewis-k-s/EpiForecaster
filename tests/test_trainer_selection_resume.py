@@ -1,36 +1,24 @@
-"""Tests for CRPS auxiliary checkpoint, resume policy, and probe persistence."""
+"""Training progress: auxiliary CRPS selection, resume policy and RNG state."""
 
-import inspect
 import logging
 import random
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
 from models.configs import TrainingParams
-from training.epiforecaster_trainer import EpiForecasterTrainer
+from training.checkpoints import CheckpointStore, capture_rng_state, restore_rng_state
+from training.grad_utils import group_parameters_by_component
+from training.progress import TrainingProgress
 
 HEADS = ["ww", "hosp", "cases", "deaths"]
 
 
-def _crps_trainer(observation_loss: str = "nll") -> EpiForecasterTrainer:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.config = SimpleNamespace(
-        training=SimpleNamespace(selection_required_heads=HEADS),
-        output=SimpleNamespace(save_checkpoints=True),
+def _crps(progress: TrainingProgress, metrics: dict, epoch: int = 0):
+    return progress.observe_crps(
+        metrics, epoch=epoch, observation_loss="nll", required_heads=HEADS
     )
-    trainer.criterion = SimpleNamespace(observation_loss=observation_loss)
-    trainer.best_val_crps = float("inf")
-    trainer.best_val_selection_score = 7.0
-    trainer.best_val_selection_metric = "mean_target_wis"
-    trainer.saved = []
-    trainer._save_checkpoint = lambda *a, **k: trainer.saved.append((a, k))
-    trainer._status = lambda *a, **k: trainer.__dict__.setdefault("logs", []).append(
-        (a, k)
-    )
-    return trainer
 
 
 def test_retain_best_crps_requires_probabilistic_loss() -> None:
@@ -48,109 +36,168 @@ def test_retain_best_crps_requires_probabilistic_loss() -> None:
     )
 
 
-def test_invalid_crps_epoch_skips_auxiliary_save_with_warning() -> None:
-    trainer = _crps_trainer()
+def test_invalid_crps_epoch_skips_auxiliary_save_with_warning(caplog) -> None:
+    progress = TrainingProgress()
     good = {f"crps_{h}_log1p_per_100k": 2.0 for h in HEADS}
     missing = {f"crps_{h}_log1p_per_100k": 1.0 for h in HEADS[:-1]}
     invalid = dict(good, invalid_prediction_count_ww=3)
     nonfinite = dict(good, crps_ww_log1p_per_100k=float("nan"))
-    for metrics in (missing, invalid, nonfinite):
-        trainer._maybe_save_crps_checkpoint(0, 1.0, metrics)
-    assert trainer.saved == []
-    assert trainer.best_val_crps == float("inf")
-    assert len(trainer.logs) == 3
-    assert all(a[1] == logging.WARNING for a, _ in trainer.logs)
-    trainer._maybe_save_crps_checkpoint(1, 1.0, good)
-    assert len(trainer.saved) == 1
+    with caplog.at_level(logging.WARNING, logger="training.progress"):
+        for metrics in (missing, invalid, nonfinite):
+            assert _crps(progress, metrics) is None
+    assert progress.best_crps == float("inf")
+    assert len(caplog.records) == 3
+    assert _crps(progress, good, epoch=1) == (2.0, "mean_target_crps")
 
 
-def test_crps_save_follows_primary_bookkeeping_in_epoch_loop() -> None:
-    source = inspect.getsource(EpiForecasterTrainer._run_training)
-    crps = source.index("self._maybe_save_crps_checkpoint(")
-    assert crps > source.index("self.best_val_selection_score = val_selection_score")
-    assert crps > source.index('self.training_history["epoch_times"].append')
-
-
-def _resume_trainer(config_metric: str, saved_metric: str, score: float = 1.0):
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.config = SimpleNamespace(
-        training=SimpleNamespace(selection_metric=config_metric)
+def test_auxiliary_crps_does_not_change_primary_selection() -> None:
+    progress = TrainingProgress(
+        best_selection_score=7.0, best_selection_metric="mean_target_wis"
     )
-    trainer.best_val_selection_score = score
-    trainer.best_val_selection_metric = saved_metric
-    trainer._resume_selection_metric = None
-    return trainer
+    improved = [
+        epoch
+        for epoch, score in enumerate([2.0, 3.0, 1.0])
+        if _crps(progress, {f"crps_{h}_log1p_per_100k": score for h in HEADS}, epoch)
+    ]
+    assert improved == [0, 2]
+    assert progress.best_crps == 1.0
+    assert progress.best_selection_score == 7.0
+    assert progress.best_selection_metric == "mean_target_wis"
+
+
+def test_validation_tracks_best_series_and_patience() -> None:
+    progress = TrainingProgress()
+    metrics = {"loss_ww": 10.0, "mae_hosp_log1p_per_100k": 3.0, "rmse": 1.0}
+    verdict = progress.observe_validation(
+        val_loss=999.0, val_metrics=metrics, score=2.0, metric="m", patience=2
+    )
+    assert verdict.improved and not verdict.stop
+    assert progress.best_joint_loss == 999.0
+    assert progress.best_series_metrics == {
+        "loss_ww": 10.0,
+        "mae_hosp_log1p_per_100k": 3.0,
+    }
+    for expected_stop in (False, True):
+        verdict = progress.observe_validation(
+            val_loss=1.0, val_metrics={}, score=5.0, metric="m", patience=2
+        )
+        assert verdict == type(verdict)(improved=False, stop=expected_stop)
+    assert progress.patience_counter == 2
+    # Disabled early stopping keeps the count at zero.
+    progress.observe_validation(
+        val_loss=1.0, val_metrics={}, score=5.0, metric="m", patience=None
+    )
+    assert progress.patience_counter == 0
+    assert progress.results()["best_val_loss"] == 2.0
+
+
+def _checkpoint(metric: str, score: float = 1.0) -> dict:
+    return {
+        "best_val_selection_score": score,
+        "best_val_selection_metric": metric,
+        "training_history": {"val_mae": [0.3]},
+    }
 
 
 def test_resume_explicit_metric_mismatch_raises() -> None:
-    trainer = _resume_trainer("mean_target_wis", "mean_target_crps")
     with pytest.raises(ValueError, match="selection metric mismatch"):
-        trainer._validate_resumed_selection_metric("mean_target_wis")
-    trainer = _resume_trainer("mean_target_wis", "mean_target_wis")
-    trainer._validate_resumed_selection_metric("mean_target_wis")
+        TrainingProgress.from_checkpoint(
+            _checkpoint("mean_target_crps"), selection_metric="mean_target_wis"
+        )
+    TrainingProgress.from_checkpoint(
+        _checkpoint("mean_target_wis"), selection_metric="mean_target_wis"
+    )
 
 
 def test_resume_auto_compares_on_first_validation() -> None:
-    trainer = _resume_trainer("auto", "mean_target_wis")
-    trainer._resume_selection_metric = trainer.best_val_selection_metric
+    progress = TrainingProgress.from_checkpoint(
+        _checkpoint("mean_target_wis"), selection_metric="auto"
+    )
+    assert progress.pending_resume_metric == "mean_target_wis"
     with pytest.raises(ValueError, match="selection metric mismatch"):
-        trainer._validate_resumed_selection_metric("mean_target_crps")
-    trainer._resume_selection_metric = "mean_target_crps"
-    trainer._validate_resumed_selection_metric("mean_target_crps")
-    assert trainer._resume_selection_metric is None
+        progress.check_resumed_metric("mean_target_crps")
+    assert progress.pending_resume_metric is None
 
 
-def test_patience_and_rng_state_round_trip() -> None:
+def test_resume_without_a_finite_best_skips_the_metric_check() -> None:
+    progress = TrainingProgress.from_checkpoint(
+        _checkpoint("mean_target_crps", score=float("inf")),
+        selection_metric="mean_target_wis",
+    )
+    assert progress.pending_resume_metric is None
+
+
+def test_resume_migrates_legacy_history_and_best_loss() -> None:
+    progress = TrainingProgress.from_checkpoint(
+        {"best_val_loss": 0.4, "training_history": {"val_mae": [0.4]}},
+        selection_metric="auto",
+    )
+    assert progress.best_selection_score == 0.4
+    assert progress.best_joint_loss == 0.4
+    assert progress.history["val_selection_score"] == [0.4]
+    assert progress.history["val_selection_metric"] == ["mean_target_mae"]
+    assert "val_mae" not in progress.history
+    assert progress.history["train_loss"] == []
+
+
+def test_progress_round_trips_through_checkpoint_fields() -> None:
+    progress = TrainingProgress(
+        best_selection_score=1.5,
+        best_selection_metric="mean_target_wis",
+        best_joint_loss=2.0,
+        best_series_metrics={"loss_ww": 1.0},
+        best_crps=3.0,
+        patience_counter=4,
+    )
+    progress.record_epoch(
+        train_loss=1.0,
+        val_loss=2.0,
+        score=1.5,
+        metric="mean_target_wis",
+        val_metrics={"rmse": 0.5},
+        learning_rate=0.1,
+        seconds=1.0,
+    )
+    restored = TrainingProgress.from_checkpoint(
+        progress.checkpoint_fields(), selection_metric="mean_target_wis"
+    )
+    assert restored == progress
+
+
+def test_rng_state_round_trip() -> None:
     random.seed(1)
     np.random.seed(1)
     torch.manual_seed(1)
-    state = EpiForecasterTrainer._capture_rng_state()
+    state = capture_rng_state()
     expected = (random.random(), np.random.rand(), torch.rand(1).item())
     random.seed(9)
     np.random.seed(9)
     torch.manual_seed(9)
-    EpiForecasterTrainer._restore_rng_state(state)
+    restore_rng_state(state)
     assert (random.random(), np.random.rand(), torch.rand(1).item()) == expected
-    EpiForecasterTrainer._restore_rng_state(None)
+    restore_rng_state(None)
 
 
-def test_probe_names_strip_compile_prefix_and_persist_only_when_active() -> None:
-    source = inspect.getsource(EpiForecasterTrainer._init_gradient_norm_groups)
-    assert '.replace("_orig_mod.", "")' in source
-    run_source = inspect.getsource(EpiForecasterTrainer.setup_logging)
-    assert "pathway_gradient_frequency > 0" in run_source
+def test_probe_names_strip_compile_prefix() -> None:
+    class _Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.beta_projection = torch.nn.Linear(1, 1)
+
+    _, names = group_parameters_by_component(torch.compile(_Model()))
+    assert names == ["beta_projection.weight", "beta_projection.bias"]
 
 
-def test_checkpoint_saves_patience_and_rng_state(tmp_path) -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    model = torch.nn.Linear(1, 1)
-    trainer.model = model
-    trainer._uncompiled_model = model
-    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-    trainer.scheduler = None
-    trainer.global_step = 3
-    trainer.best_val_loss = 1.0
-    trainer.best_val_crps = 1.0
-    trainer.best_val_selection_score = 1.0
-    trainer.best_val_selection_metric = "mean_target_mae"
-    trainer.best_val_joint_loss = 1.0
-    trainer.best_val_series_metrics = {}
-    trainer.training_history = {}
-    trainer.patience_counter = 4
-    trainer.latent_scale_state = None
-    trainer.precision_policy = SimpleNamespace(
-        param_dtype=torch.float32,
-        autocast_enabled=False,
-        autocast_dtype=None,
-        optimizer_eps=1e-8,
-    )
-    trainer._active_residual_schedule_state = None
-    trainer._get_config_for_save = lambda: {}
-    trainer._status = lambda *a, **k: None
-    trainer.checkpoint_dir = tmp_path
-    trainer._save_checkpoint(0, 1.0)
-    checkpoint = torch.load(
-        next(tmp_path.glob("checkpoint_epoch_*.pt")), weights_only=False
-    )
-    assert checkpoint["patience_counter"] == 4
-    assert set(checkpoint["rng_state"]) == {"python", "numpy", "torch"}
+def test_checkpoint_store_names_files_and_requires_the_best(tmp_path) -> None:
+    store = CheckpointStore(tmp_path / "checkpoints")
+    with pytest.raises(FileNotFoundError, match="best checkpoint is missing"):
+        store.best_path()
+    for kind in ("epoch", "best", "final", "best_crps"):
+        store.save({"epoch": 3, "kind": kind}, kind=kind)
+    assert sorted(path.name for path in store.directory.iterdir()) == [
+        "best_crps_model.pt",
+        "best_model.pt",
+        "checkpoint_epoch_0003.pt",
+        "final_model.pt",
+    ]
+    assert torch.load(store.best_path(), weights_only=False)["kind"] == "best"

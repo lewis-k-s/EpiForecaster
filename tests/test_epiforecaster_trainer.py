@@ -13,9 +13,19 @@ from evaluation.selection_scores import (
     compute_mean_target_nll,
     compute_validation_selection_score,
 )
-from training.epiforecaster_trainer import (
-    EpiForecasterTrainer,
-    normalize_training_history,
+from training.checkpoints import check_checkpoint_contract
+from training.epiforecaster_trainer import EpiForecasterTrainer
+from training.progress import early_stopping_patience, normalize_training_history
+from training.run_artifacts import (
+    write_latent_gradient_probe,
+    write_latent_scale_receipt,
+    write_mobility_diagnostics,
+)
+from training.run_setup import fit_latent_scales
+from tests.dataset_test_helpers import (
+    make_epi_config,
+    make_tiny_epi_dataset,
+    write_zarr_dataset,
 )
 from models.configs import (
     EpiForecasterConfig,
@@ -67,19 +77,16 @@ def _mock_canonical_region_coordinate(
     mock_dataset_class.load_canonical_dataset.return_value = aligned_dataset
 
 
-def test_persist_mobility_diagnostics_writes_all_splits(tmp_path) -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.train_dataset = SimpleNamespace(
-        mobility_diagnostics={"run_id": "train", "positive_edge_count": 3}
+def test_mobility_diagnostics_written_for_all_splits(tmp_path) -> None:
+    write_mobility_diagnostics(
+        tmp_path,
+        {
+            name: SimpleNamespace(
+                mobility_diagnostics={"run_id": name, "positive_edge_count": count}
+            )
+            for name, count in (("train", 3), ("validation", 2), ("test", 1))
+        },
     )
-    trainer.val_dataset = SimpleNamespace(
-        mobility_diagnostics={"run_id": "validation", "positive_edge_count": 2}
-    )
-    trainer.test_dataset = SimpleNamespace(
-        mobility_diagnostics={"run_id": "test", "positive_edge_count": 1}
-    )
-
-    trainer._persist_mobility_diagnostics(tmp_path)
 
     payload = json.loads(
         (tmp_path / "mobility_initialization_diagnostics.json").read_text(
@@ -91,60 +98,54 @@ def test_persist_mobility_diagnostics_writes_all_splits(tmp_path) -> None:
     assert payload["test"][0]["positive_edge_count"] == 1
 
 
-def test_persist_latent_scale_state_refuses_identity_change(tmp_path) -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.latent_scale_state = _latent_scale_state()
-    trainer.config = SimpleNamespace(
-        training=SimpleNamespace(split_seed=42),
-        to_dict=lambda: {
-            "data": {"dataset_path": str(tmp_path / "dataset.zarr")},
-            "training": {"split_seed": 42},
-        },
-    )
+def test_latent_scale_receipt_refuses_identity_change(tmp_path) -> None:
+    state = _latent_scale_state()
+    config = {
+        "data": {"dataset_path": str(tmp_path / "dataset.zarr")},
+        "training": {"split_seed": 42},
+    }
 
-    trainer._persist_latent_scale_state(tmp_path)
+    write_latent_scale_receipt(tmp_path, state, config=config)
 
-    payload = json.loads(
-        (tmp_path / "latent_scale_receipt.json").read_text(encoding="utf-8")
-    )
-    assert payload["state_hash"] == trainer.latent_scale_state.state_hash
+    receipt = tmp_path / "latent_scale_receipt.json"
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    assert payload["state_hash"] == state.state_hash
     assert len(payload["receipt_hash"]) == 64
+    write_latent_scale_receipt(tmp_path, state, config=config)
     payload["scales"]["i"] = 1.0
-    (tmp_path / "latent_scale_receipt.json").write_text(
-        json.dumps(payload), encoding="utf-8"
-    )
+    receipt.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="does not match"):
-        trainer._persist_latent_scale_state(tmp_path)
+        write_latent_scale_receipt(tmp_path, state, config=config)
 
 
 def test_checkpoint_latent_scale_state_must_match_current_fit() -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.latent_scale_state = _latent_scale_state()
+    state = _latent_scale_state()
+    config = SimpleNamespace(training=TrainingParams())
     checkpoint = {
-        "latent_scale_state": trainer.latent_scale_state.to_dict(),
-        "latent_scale_state_hash": trainer.latent_scale_state.state_hash,
+        "config": {"training": {"residual_schedule": None}},
+        "latent_scale_state": state.to_dict(),
+        "latent_scale_state_hash": state.state_hash,
     }
 
-    trainer._validate_checkpoint_latent_scale_state(checkpoint)
+    check_checkpoint_contract(checkpoint, config, state, resume=False)
 
     checkpoint["latent_scale_state_hash"] = "wrong"
     with pytest.raises(ValueError, match="does not match"):
-        trainer._validate_checkpoint_latent_scale_state(checkpoint)
+        check_checkpoint_contract(checkpoint, config, state, resume=False)
 
 
-def test_persist_latent_gradient_probe_records_sorted_parameter_identity(
+def test_latent_gradient_probe_records_sorted_parameter_identity(
     tmp_path,
 ) -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer._latent_gradient_probe_names = ["rate.z", "initial_states.a"]
-
-    trainer._persist_latent_gradient_probe(tmp_path)
+    write_latent_gradient_probe(tmp_path, ["rate.z", "initial_states.a"])
 
     payload = json.loads(
         (tmp_path / "latent_gradient_probe.json").read_text(encoding="utf-8")
     )
     assert payload["parameter_names"] == ["initial_states.a", "rate.z"]
     assert len(payload["parameter_name_hash"]) == 64
+    with pytest.raises(ValueError, match="does not match the current model"):
+        write_latent_gradient_probe(tmp_path, ["rate.z"])
 
 
 def test_compute_mean_target_mae_averages_finite_available_targets() -> None:
@@ -258,8 +259,34 @@ def test_normalize_training_history_migrates_legacy_selection_series() -> None:
     assert history["val_selection_metric"] == ["mean_target_mae"]
 
 
-def test_run_reports_selection_score_to_optuna_and_tracks_joint_loss() -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
+def _tiny_training_config(tmp_path: Path) -> EpiForecasterConfig:
+    dataset_path = tmp_path / "tiny.zarr"
+    write_zarr_dataset(make_tiny_epi_dataset(periods=16, num_nodes=8), dataset_path)
+    config = make_epi_config(dataset_path)
+    config.training = TrainingParams(
+        epochs=2,
+        batch_size=8,
+        device="cpu",
+        enable_mixed_precision=False,
+        num_workers=0,
+        val_workers=0,
+        test_workers=0,
+        persistent_workers=False,
+        prefetch_factor=None,
+        plot_forecasts=False,
+        early_stopping_patience=None,
+        run_final_evaluation=False,
+        selection_metric="mean_target_mae",
+    )
+    config.output = OutputConfig(
+        log_dir=str(tmp_path / "training"),
+        experiment_name="selection",
+        wandb_mode="disabled",
+    )
+    return config
+
+
+def test_run_reports_selection_score_to_optuna(tmp_path) -> None:
     reports: list[tuple[float, int]] = []
 
     class _Trial:
@@ -269,96 +296,79 @@ def test_run_reports_selection_score_to_optuna_and_tracks_joint_loss() -> None:
         def should_prune(self) -> bool:
             return False
 
-    class _Model:
-        def parameters(self):
-            return []
-
-    trainer.config = SimpleNamespace(
-        output=SimpleNamespace(
-            experiment_name="selection_test",
-            save_checkpoints=True,
-            checkpoint_frequency=1,
-            save_best_only=True,
-            write_granular_eval=False,
-        ),
-        training=SimpleNamespace(
-            profiler=SimpleNamespace(enabled=False),
-            max_batches=None,
-            epochs=1,
-            selection_metric="auto",
-            retain_best_crps_checkpoint=False,
-            selection_required_heads=["ww", "hosp", "cases", "deaths"],
-            scheduler_type="none",
-            plot_forecasts=False,
-            run_final_evaluation=False,
-        ),
+    trainer = EpiForecasterTrainer(
+        _tiny_training_config(tmp_path),
+        trial=_Trial(),
+        pruning_start_epoch=0,
+        model_id="model",
     )
-    trainer.experiment_dir = None
-    trainer.wandb_run = None
-    trainer.current_epoch = 0
-    trainer.global_step = 0
-    trainer.device = torch.device("cpu")
-    trainer.nan_loss_triggered = False
-    trainer.best_val_loss = float("inf")
-    trainer.best_val_selection_score = float("inf")
-    trainer.best_val_selection_metric = "mean_target_mae"
-    trainer.best_val_joint_loss = float("inf")
-    trainer.best_val_series_metrics = {}
-    trainer.patience_counter = 0
-    trainer.scheduler = None
-    trainer.criterion = SimpleNamespace(observation_loss="mse")
-    trainer.trial = _Trial()
-    trainer.pruning_start_epoch = 0
-    trainer.val_loader = object()
-    trainer.test_loader = object()
-    trainer.model = _Model()
-    trainer._status = lambda *args, **kwargs: None
-    trainer._train_epoch = lambda: 123.0
-    trainer._log_epoch = lambda *args, **kwargs: None
-    trainer._write_main_model_aggregate_csvs = lambda *args, **kwargs: None
-    trainer._shutdown_loader_iterator = lambda *args, **kwargs: None
-    trainer._is_early_stopping_enabled = lambda: True
-    trainer._save_checkpoint = lambda *args, **kwargs: None
-    trainer._best_checkpoint_path = lambda: Path("best_model.pt")
-    trainer._load_best_model_for_final_evaluation = lambda: pytest.fail(
-        "workflow-managed training must not run final evaluation"
-    )
-    trainer.cleanup_dataloaders = lambda: None
-    trainer._evaluate_split = lambda *args, **kwargs: (
-        999.0,
-        {
-            "mae_ww_log1p_per_100k": 1.0,
-            "mae_hosp_log1p_per_100k": 3.0,
-            "mae_cases_log1p_per_100k": float("nan"),
-            "mae_deaths_log1p_per_100k": None,
-            "loss_ww": 10.0,
-        },
-        {},
-    )
-    trainer.test_epoch = lambda **_kwargs: pytest.fail(
-        "workflow-managed training must not run the test split"
-    )
-
     results = trainer.run()
 
-    assert reports == [(2.0, 0)]
-    assert results["best_val_selection_score"] == pytest.approx(2.0)
-    assert results["best_val_loss"] == pytest.approx(2.0)
-    assert results["best_val_joint_loss"] == pytest.approx(999.0)
-    assert results["best_val_series_metrics"]["loss_ww"] == pytest.approx(10.0)
-    assert trainer.training_history["val_selection_score"] == [2.0]
-    assert trainer.training_history["val_selection_metric"] == ["mean_target_mae"]
-    assert "val_mae" not in trainer.training_history
+    history = trainer.progress.history
+    assert [score for score, _ in reports] == history["val_selection_score"]
+    assert [epoch for _, epoch in reports] == [0, 1]
+    assert history["val_selection_metric"] == ["mean_target_mae"] * 2
+    assert results["best_val_selection_score"] == min(history["val_selection_score"])
+    assert results["best_val_loss"] == results["best_val_selection_score"]
+    # Workflow-managed training defers the final evaluation.
+    run_dir = tmp_path / "training/selection/model"
+    assert (run_dir / "checkpoints/best_model.pt").is_file()
+    assert not (run_dir / "test_summary.json").exists()
 
 
-def test_best_checkpoint_path_raises_when_best_model_missing(tmp_path) -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.config = SimpleNamespace(output=SimpleNamespace(save_checkpoints=True))
-    trainer.checkpoint_dir = tmp_path / "checkpoints"
-    trainer.checkpoint_dir.mkdir()
+def test_persistent_nonfinite_loss_halts_training(tmp_path, monkeypatch) -> None:
+    from evaluation.losses import JointInferenceLoss
 
-    with pytest.raises(FileNotFoundError, match="best checkpoint is missing"):
-        trainer._best_checkpoint_path()
+    original = JointInferenceLoss.forward
+
+    def nonfinite(self, *args, **kwargs):
+        return original(self, *args, **kwargs) * float("nan")
+
+    monkeypatch.setattr(JointInferenceLoss, "forward", nonfinite)
+    config = _tiny_training_config(tmp_path)
+    config.training.nan_loss_patience = 2
+    config.training.progress_log_frequency = 1
+    trainer = EpiForecasterTrainer(config, model_id="model")
+
+    trainer.run()
+
+    run_dir = tmp_path / "training/selection/model"
+    manifest = json.loads((run_dir / "training_dynamics_manifest.json").read_text())
+    assert manifest["status"] == "nonfinite_halt"
+    rows = [
+        json.loads(line)
+        for line in (run_dir / "training_dynamics.jsonl").read_text().splitlines()
+    ]
+    assert [row["step"] for row in rows] == [0, 1]
+    assert trainer.progress.history["val_loss"] == []
+    assert not (run_dir / "checkpoints/final_model.pt").exists()
+
+
+def test_run_raises_trial_pruned_and_finalizes_dynamics(tmp_path) -> None:
+    optuna = pytest.importorskip("optuna")
+
+    class _Trial:
+        def report(self, value: float, step: int) -> None:
+            pass
+
+        def should_prune(self) -> bool:
+            return True
+
+    trainer = EpiForecasterTrainer(
+        _tiny_training_config(tmp_path),
+        trial=_Trial(),
+        pruning_start_epoch=0,
+        model_id="model",
+    )
+    with pytest.raises(optuna.TrialPruned):
+        trainer.run()
+    manifest = json.loads(
+        (
+            tmp_path / "training/selection/model/training_dynamics_manifest.json"
+        ).read_text()
+    )
+    assert manifest["status"] == "pruned"
+    assert trainer.train_loader is None
 
 
 class TestEpiForecasterTrainer:
@@ -394,28 +404,15 @@ class TestEpiForecasterTrainer:
         )
 
     def test_early_stopping_disabled_during_synth_only_curriculum(self):
-        trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-        trainer.config = SimpleNamespace(
-            training=SimpleNamespace(early_stopping_patience=5),
-        )
-        trainer.real_run_id = "real"
-        trainer.curriculum_sampler = SimpleNamespace(
-            state=SimpleNamespace(synth_ratio=1.0)
-        )
-
-        assert trainer._is_early_stopping_enabled() is False
+        assert early_stopping_patience(5, synth_ratio=1.0, has_real_data=True) is None
 
     def test_early_stopping_enabled_once_curriculum_mixes_real_data(self):
-        trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-        trainer.config = SimpleNamespace(
-            training=SimpleNamespace(early_stopping_patience=5),
+        assert early_stopping_patience(5, synth_ratio=0.8, has_real_data=True) == 5
+        assert early_stopping_patience(5, synth_ratio=1.0, has_real_data=False) == 5
+        assert early_stopping_patience(5, synth_ratio=None, has_real_data=True) == 5
+        assert (
+            early_stopping_patience(None, synth_ratio=None, has_real_data=True) is None
         )
-        trainer.real_run_id = "real"
-        trainer.curriculum_sampler = SimpleNamespace(
-            state=SimpleNamespace(synth_ratio=0.8)
-        )
-
-        assert trainer._is_early_stopping_enabled() is True
 
     @patch("data.dataset_factory.EpiDataset")
     @patch("training.epiforecaster_trainer.build_model")
@@ -516,8 +513,7 @@ class TestEpiForecasterTrainer:
         minimal_config.training.loss.joint.adaptive_scheme = "gradnorm"
         trainer = EpiForecasterTrainer(minimal_config)
         assert trainer._compiled_training_step is not None
-        assert trainer.gradnorm_controller is not None
-        assert trainer.gradnorm_optimizer is not None
+        assert trainer.gradnorm is not None
 
     @patch("data.dataset_factory.EpiDataset")
     @patch("training.epiforecaster_trainer.build_model")
@@ -557,9 +553,9 @@ class TestEpiForecasterTrainer:
         minimal_config.training.loss.joint.observation_loss = "crps"
         minimal_config.training.loss.joint.adaptive_scheme = "gradnorm"
         trainer = EpiForecasterTrainer(minimal_config)
-        trainer._save_checkpoint(epoch=0, val_loss=1.0, is_best=False, is_final=False)
+        trainer._save_checkpoint(epoch=0, val_loss=1.0, kind="epoch")
 
-        ckpt_files = list((trainer.checkpoint_dir).glob("checkpoint_epoch_*.pt"))
+        ckpt_files = list(trainer.checkpoints.directory.glob("checkpoint_epoch_*.pt"))
         assert ckpt_files
         checkpoint = torch.load(ckpt_files[0], map_location="cpu", weights_only=False)
         assert "gradnorm_controller_state_dict" in checkpoint
@@ -567,46 +563,19 @@ class TestEpiForecasterTrainer:
         assert checkpoint["val_selection_metric"] == "mean_target_mae"
 
 
-def test_auxiliary_crps_checkpoint_does_not_change_primary_selection():
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.config = SimpleNamespace(
-        training=SimpleNamespace(
-            selection_required_heads=["ww", "hosp", "cases", "deaths"]
-        ),
-        output=SimpleNamespace(save_checkpoints=True),
-    )
-    trainer.criterion = SimpleNamespace(observation_loss="nll")
-    trainer.best_val_crps = float("inf")
-    trainer.best_val_selection_score = 7.0
-    trainer.best_val_selection_metric = "mean_target_wis"
-    saved = []
-    trainer._save_checkpoint = lambda *args, **kwargs: saved.append((args, kwargs))
-    for epoch, score in enumerate([2.0, 3.0, 1.0]):
-        metrics = {
-            f"crps_{h}_log1p_per_100k": score for h in ["ww", "hosp", "cases", "deaths"]
-        }
-        trainer._maybe_save_crps_checkpoint(epoch, 99.0, metrics)
-    assert [args[0] for args, _ in saved] == [0, 2]
-    assert all(kwargs["is_best_crps"] for _, kwargs in saved)
-    assert all(
-        kwargs["val_selection_metric"] == "mean_target_crps" for _, kwargs in saved
-    )
-    assert trainer.best_val_selection_score == 7.0
-    assert trainer.best_val_selection_metric == "mean_target_wis"
-    assert trainer.best_val_crps == 1.0
-
-
 def test_explicit_selection_resume_rejects_policy_or_distribution_changes():
     import copy
     from dataclasses import asdict
-    from models.configs import TrainingParams
 
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.config = SimpleNamespace(
+    config = SimpleNamespace(
         training=TrainingParams(selection_metric="mean_target_wis")
     )
-    checkpoint = {"config": {"training": asdict(trainer.config.training)}}
-    trainer._validate_checkpoint_selection_contract(checkpoint)
+    checkpoint = {
+        "config": {"training": asdict(config.training)},
+        "latent_scale_state": None,
+        "latent_scale_state_hash": None,
+    }
+    check_checkpoint_contract(checkpoint, config, None, resume=True)
     for field, value in [
         ("selection_metric", "mean_target_crps"),
         ("selection_required_heads", ["cases"]),
@@ -614,82 +583,65 @@ def test_explicit_selection_resume_rejects_policy_or_distribution_changes():
         changed = copy.deepcopy(checkpoint)
         changed["config"]["training"][field] = value
         with pytest.raises(ValueError, match="selection contract"):
-            trainer._validate_checkpoint_selection_contract(changed)
+            check_checkpoint_contract(changed, config, None, resume=True)
+        # The load for final evaluation does not continue the selection.
+        check_checkpoint_contract(changed, config, None, resume=False)
     changed = copy.deepcopy(checkpoint)
     changed["config"]["training"]["loss"]["joint"]["distribution_family"] = "student_t"
     with pytest.raises(ValueError, match="observation contract"):
-        trainer._validate_checkpoint_selection_contract(changed)
+        check_checkpoint_contract(changed, config, None, resume=True)
 
 
-def _latent_fit_trainer(
-    scaling: str, *, require_complete_targets: bool = True
-) -> EpiForecasterTrainer:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    latent = SimpleNamespace(
+def _latent_config(scaling: str, *, require_complete_targets: bool = True):
+    return SimpleNamespace(
         total_weight=0.01,
         scaling=scaling,
         require_complete_targets=require_complete_targets,
         scale_floors={name: 1.0e-6 for name in LATENT_SCALE_TASKS},
     )
-    trainer.config = SimpleNamespace(
-        training=SimpleNamespace(
-            loss=SimpleNamespace(joint=SimpleNamespace(latent=latent))
-        ),
-        data=SimpleNamespace(dataset_path="data.zarr"),
-    )
-    trainer.train_dataset = object()
-    trainer.val_dataset = object()
-    trainer.test_dataset = None
-    return trainer
 
 
 def test_latent_scale_fit_is_skipped_when_scaling_is_none() -> None:
-    trainer = _latent_fit_trainer("none")
+    splits = (object(), object(), None)
     with (
-        patch(
-            "training.epiforecaster_trainer.validate_complete_latent_targets"
-        ) as validate,
-        patch("training.epiforecaster_trainer.fit_latent_scale_state") as fit,
+        patch("training.run_setup.validate_complete_latent_targets") as validate,
+        patch("training.run_setup.fit_latent_scale_state") as fit,
     ):
-        assert trainer._fit_latent_scale_state() is None
+        assert (
+            fit_latent_scales(_latent_config("none"), splits, dataset_identity="d")
+            is None
+        )
 
     # Completeness is still enforced on every present split; the fit is not run.
-    assert [call.args[0] for call in validate.call_args_list] == [
-        trainer.train_dataset,
-        trainer.val_dataset,
-    ]
+    assert [call.args[0] for call in validate.call_args_list] == list(splits[:2])
     fit.assert_not_called()
 
 
 @pytest.mark.parametrize("scaling", ["std", "asinh"])
 def test_latent_scale_fit_runs_for_scaled_losses(scaling: str) -> None:
-    trainer = _latent_fit_trainer(scaling, require_complete_targets=False)
+    splits = (object(), object(), None)
     state = _latent_scale_state()
     with (
-        patch(
-            "training.epiforecaster_trainer.validate_complete_latent_targets"
-        ) as validate,
-        patch(
-            "training.epiforecaster_trainer.fit_latent_scale_state", return_value=state
-        ) as fit,
+        patch("training.run_setup.validate_complete_latent_targets") as validate,
+        patch("training.run_setup.fit_latent_scale_state", return_value=state) as fit,
     ):
-        assert trainer._fit_latent_scale_state() is state
+        assert (
+            fit_latent_scales(
+                _latent_config(scaling, require_complete_targets=False),
+                splits,
+                dataset_identity="data.zarr",
+            )
+            is state
+        )
 
     validate.assert_not_called()
-    assert fit.call_args.args[0] is trainer.train_dataset
+    assert fit.call_args.args[0] is splits[0]
+    assert fit.call_args.kwargs["dataset_identity"] == "data.zarr"
 
 
-def test_block_build_records_carry_the_global_step(tmp_path) -> None:
-    trainer = EpiForecasterTrainer.__new__(EpiForecasterTrainer)
-    trainer.experiment_dir = tmp_path
-    trainer.global_step = 17
-
-    trainer._append_block_build_record({"kind": "block", "block_index": 2})
-
-    line = (tmp_path / "curriculum_block_builds.jsonl").read_text().strip()
-    assert json.loads(line) == {
-        "schema_version": 1,
-        "kind": "block",
-        "block_index": 2,
-        "global_step": 17,
-    }
+def test_latent_scale_fit_is_skipped_without_latent_weight() -> None:
+    config = _latent_config("std")
+    config.total_weight = 0.0
+    assert (
+        fit_latent_scales(config, (object(), None, None), dataset_identity="d") is None
+    )

@@ -346,3 +346,29 @@ class TrainingDynamicsWriter:
             manifest["summary"] = _json_safe(summary)
         _atomic_write_json(self.manifest_path, manifest)
         return manifest
+
+
+def step_dynamics_values(
+    log_data: dict[str, Any],
+    *,
+    grad_norm: float,
+    clip_threshold: float,
+) -> dict[str, Any]:
+    """The dynamics record of one optimizer step.
+
+    Keys are the step's log keys with ``/`` replaced by ``_``, without the
+    epoch, plus the clip threshold and the clip factor. The clip factor is NaN
+    when the pre-clip gradient norm is not finite.
+    """
+    values = {
+        key.replace("/", "_"): value
+        for key, value in log_data.items()
+        if key != "epoch"
+    }
+    values["gradient_clip_threshold"] = clip_threshold
+    values["gradient_clip_factor"] = (
+        min(1.0, clip_threshold / max(grad_norm, 1.0e-12))
+        if math.isfinite(grad_norm)
+        else float("nan")
+    )
+    return values
