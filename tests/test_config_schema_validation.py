@@ -199,7 +199,7 @@ def test_observation_heads_reject_wastewater_gamma_priors_outside_bounds(field, 
 
 @pytest.mark.epiforecaster
 def test_observation_heads_accept_wastewater_gamma_parameterization():
-    """Wastewater routes through SheddingConvolution, which supports Gamma."""
+    """The wastewater shedding kernel supports Gamma."""
     cfg = ObservationHeadConfig(kernel_parameterization_ww="gamma")
     assert cfg.kernel_parameterization_ww == "gamma"
     assert cfg.kernel_gamma_shape_ww == pytest.approx(2.0)
@@ -209,6 +209,6 @@ def test_observation_heads_accept_wastewater_gamma_parameterization():
 @pytest.mark.epiforecaster
 @pytest.mark.parametrize("head", ["hosp", "cases", "deaths"])
 def test_observation_heads_accept_clinical_gamma_parameterization(head):
-    """Clinical heads route through DelayKernel, which supports Gamma."""
+    """The clinical delay kernels support Gamma."""
     cfg = ObservationHeadConfig(**{f"kernel_parameterization_{head}": "gamma"})
     assert getattr(cfg, f"kernel_parameterization_{head}") == "gamma"

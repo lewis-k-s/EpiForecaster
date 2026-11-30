@@ -51,7 +51,7 @@ class TestEpiForecaster:
         }
 
     def test_clinical_gamma_priors_reach_delay_kernels(self, basic_config):
-        """Configured hosp/cases Gamma priors wire into their DelayKernels."""
+        """Configured hosp/cases Gamma priors wire into their delay kernels."""
         basic_config["observation_heads"] = ObservationHeadConfig(
             kernel_gamma_shape_hosp=6.5,
             kernel_gamma_scale_hosp=1.7,

@@ -22,10 +22,7 @@ from models.configs import (
     resolve_residual_schedule_phase,
 )
 from models.epiforecaster import EpiForecaster
-from models.observation_heads import (
-    ClinicalObservationHead,
-    WastewaterObservationHead,
-)
+from models.observation_heads import DELAY_KERNEL, SHEDDING_KERNEL, ObservationHead
 from training.checkpoints import check_checkpoint_contract
 
 pytestmark = pytest.mark.epiforecaster
@@ -191,25 +188,19 @@ class TestResidualScheduleConfig:
         assert rebuilt.training.residual_schedule == cfg.training.residual_schedule
 
 
-_HEAD_FACTORIES = (
-    lambda: ClinicalObservationHead(
+_HEAD_FACTORIES = tuple(
+    lambda family=family: ObservationHead(
+        kernel_family=family,
         residual_dim=8,
         delta_forecasting=False,
         anchor_mode="disabled",
-    ),
-    lambda: WastewaterObservationHead(
-        residual_dim=8,
-        delta_forecasting=False,
-        anchor_mode="disabled",
-    ),
+    )
+    for family in (DELAY_KERNEL, SHEDDING_KERNEL)
 )
 
 
 def _forward_kwargs(head, trajectory, context):
-    kwargs: dict[str, Any] = {"I_trajectory": trajectory, "obs_context": context}
-    if isinstance(head, WastewaterObservationHead):
-        kwargs["population"] = torch.ones(trajectory.shape)
-    return kwargs
+    return {"I_trajectory": trajectory, "obs_context": context}
 
 
 class TestHeadResidualBound:

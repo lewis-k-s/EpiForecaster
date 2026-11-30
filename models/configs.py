@@ -7,6 +7,8 @@ from typing import Any, cast
 import yaml
 from omegaconf import MISSING, DictConfig, OmegaConf
 
+from models.observation_heads import DELAY_KERNEL, SHEDDING_KERNEL
+
 GNN_TYPES = ["gcn", "gat"]
 GRAPH_ADJACENCY_SOURCES = ["mobility", "spatial_knn", "spatial_queen"]
 OBSOLETE_MOBILITY_DATA_FIELDS = {
@@ -715,12 +717,12 @@ class ObservationHeadConfig:
     kernel_gamma_shape_deaths: float = 12.25
     kernel_gamma_scale_deaths: float = 0.5714285714285714
     # Gamma(shape, scale) prior for the hospitalization delay kernel.
-    # Gamma(5, 2) is the long-standing ClinicalObservationHead initializer
+    # Gamma(5, 2) is the long-standing clinical observation head initializer
     # (mean delay 10 days); this field makes that implicit prior explicit.
     kernel_gamma_shape_hosp: float = 5.0
     kernel_gamma_scale_hosp: float = 2.0
     # Gamma(shape, scale) prior for the cases delay kernel, matching the same
-    # shared ClinicalObservationHead initializer.
+    # shared clinical observation head initializer.
     kernel_gamma_shape_cases: float = 5.0
     kernel_gamma_scale_cases: float = 2.0
     kernel_mlp_ww: bool = False
@@ -805,8 +807,7 @@ class ObservationHeadConfig:
         ]:
             if value <= 0:
                 raise ValueError(f"{name} must be positive, got {value}")
-        # Wastewater routes through SheddingConvolution and the clinical heads
-        # through DelayKernel; both support the bounded Gamma family.
+        # The shedding and delay kernels both support the bounded Gamma family.
         for name, value, allowed in [
             (
                 "kernel_parameterization_ww",
@@ -833,18 +834,21 @@ class ObservationHeadConfig:
                 raise ValueError(
                     f"{name} must be one of {sorted(allowed)}, got {value!r}"
                 )
-        # These boxes mirror the smooth open-interval Gamma transforms in
-        # observation_heads.py. Validate priors at config load so frozen Gamma
-        # kernels cannot bypass their declared scientific family.
-        for name, value, lower, upper in [
-            ("kernel_gamma_shape_ww", self.kernel_gamma_shape_ww, 1.0, 30.0),
-            ("kernel_gamma_scale_ww", self.kernel_gamma_scale_ww, 0.2, 15.0),
-            ("kernel_gamma_shape_hosp", self.kernel_gamma_shape_hosp, 1.0, 30.0),
-            ("kernel_gamma_scale_hosp", self.kernel_gamma_scale_hosp, 0.1, 5.0),
-            ("kernel_gamma_shape_cases", self.kernel_gamma_shape_cases, 1.0, 30.0),
-            ("kernel_gamma_scale_cases", self.kernel_gamma_scale_cases, 0.1, 5.0),
-            ("kernel_gamma_shape_deaths", self.kernel_gamma_shape_deaths, 1.0, 30.0),
-            ("kernel_gamma_scale_deaths", self.kernel_gamma_scale_deaths, 0.1, 5.0),
+        # Validate priors against the kernel families at config load so
+        # frozen Gamma kernels cannot bypass their declared scientific family.
+        shedding_shape = SHEDDING_KERNEL.gamma_shape_bounds
+        shedding_scale = SHEDDING_KERNEL.gamma_scale_bounds
+        delay_shape = DELAY_KERNEL.gamma_shape_bounds
+        delay_scale = DELAY_KERNEL.gamma_scale_bounds
+        for name, value, (lower, upper) in [
+            ("kernel_gamma_shape_ww", self.kernel_gamma_shape_ww, shedding_shape),
+            ("kernel_gamma_scale_ww", self.kernel_gamma_scale_ww, shedding_scale),
+            ("kernel_gamma_shape_hosp", self.kernel_gamma_shape_hosp, delay_shape),
+            ("kernel_gamma_scale_hosp", self.kernel_gamma_scale_hosp, delay_scale),
+            ("kernel_gamma_shape_cases", self.kernel_gamma_shape_cases, delay_shape),
+            ("kernel_gamma_scale_cases", self.kernel_gamma_scale_cases, delay_scale),
+            ("kernel_gamma_shape_deaths", self.kernel_gamma_shape_deaths, delay_shape),
+            ("kernel_gamma_scale_deaths", self.kernel_gamma_scale_deaths, delay_scale),
         ]:
             if not math.isfinite(value) or not lower < value < upper:
                 raise ValueError(

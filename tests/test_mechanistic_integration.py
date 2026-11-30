@@ -15,7 +15,7 @@ from models.configs import (
     SIRPhysicsConfig,
 )
 from models.epiforecaster import EpiForecaster
-from models.observation_heads import ClinicalObservationHead
+from models.observation_heads import ObservationHead
 from models.sir_rollforward import SIRRollForward, generation_interval_weights
 
 pytestmark = pytest.mark.epiforecaster
@@ -246,8 +246,8 @@ class TestRenewalForceOfInfection:
 class TestHospitalizationWeekTotal:
     def test_week_total_sums_seven_days_of_the_daily_head(self):
         torch.manual_seed(3)
-        daily = ClinicalObservationHead(kernel_length=5, learnable_kernel=False)
-        weekly = ClinicalObservationHead(
+        daily = ObservationHead(kernel_length=5, learnable_kernel=False)
+        weekly = ObservationHead(
             kernel_length=5, learnable_kernel=False, aggregation_window=7
         )
         weekly.load_state_dict(daily.state_dict())

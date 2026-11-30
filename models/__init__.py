@@ -11,12 +11,7 @@ from .aggregators import (
 from .epiforecaster import EpiForecaster
 from .transformer_backbone import TransformerBackbone
 from .mobility_gnn import MobilityDenseEncoder
-from .observation_heads import (
-    ClinicalObservationHead,
-    DelayKernel,
-    SheddingConvolution,
-    WastewaterObservationHead,
-)
+from .observation_heads import ObservationHead, ObservationKernel
 from .sir_rollforward import SIRRollForward
 
 __all__ = [
@@ -28,8 +23,6 @@ __all__ = [
     "TransformerBackbone",
     "MobilityDenseEncoder",
     "SIRRollForward",
-    "DelayKernel",
-    "SheddingConvolution",
-    "ClinicalObservationHead",
-    "WastewaterObservationHead",
+    "ObservationKernel",
+    "ObservationHead",
 ]

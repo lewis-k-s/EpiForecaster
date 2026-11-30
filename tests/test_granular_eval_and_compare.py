@@ -16,7 +16,7 @@ from dataviz.granular_comparison import compare_granular_csvs
 from evaluation.eval_loop import eval_checkpoint, evaluate_loader
 from evaluation.losses import JointInferenceLoss
 from models.configs import ObservationHeadConfig
-from models.observation_heads import ClinicalObservationHead, WastewaterObservationHead
+from models.observation_heads import SHEDDING_KERNEL, ObservationHead
 from tests.eval_test_helpers import make_granular_row, write_granular_fixture
 
 
@@ -1078,21 +1078,21 @@ class _CompiledWrapper(torch.nn.Module):
         return self._orig_mod(**kwargs)
 
 
-def _campaign_heads() -> dict[str, ClinicalObservationHead]:
+def _campaign_heads() -> dict[str, ObservationHead]:
     return {
-        "hosp": ClinicalObservationHead(
+        "hosp": ObservationHead(
             kernel_length=21,
             gamma_shape=5.0,
             gamma_scale=2.0,
             learnable_kernel=False,
             kernel_parameterization="gamma",
         ),
-        "cases": ClinicalObservationHead(
+        "cases": ObservationHead(
             kernel_length=14,
             learnable_kernel=True,
             kernel_parameterization="simplex",
         ),
-        "deaths": ClinicalObservationHead(
+        "deaths": ObservationHead(
             kernel_length=21,
             gamma_shape=12.25,
             gamma_scale=4.0 / 7.0,
@@ -1151,7 +1151,8 @@ def test_add_delay_kernel_metrics_fixed_simplex_and_gamma() -> None:
 def test_add_delay_kernel_metrics_reports_wastewater_gamma() -> None:
     from evaluation.eval_loop import _add_delay_kernel_metrics
 
-    ww_head = WastewaterObservationHead(
+    ww_head = ObservationHead(
+        kernel_family=SHEDDING_KERNEL,
         kernel_length=35,
         learnable_kernel=True,
         kernel_parameterization="gamma",
