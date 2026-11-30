@@ -1053,6 +1053,25 @@ def test_render_derives_the_full_acc_allocation(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("gres", "gpu:2", "does not match tasks / mps_clients_per_gpu"),
+        ("account", "bsc99", "account='bsc08' and nodes=1"),
+        ("nodes", 2, "account='bsc08' and nodes=1"),
+        ("runtime", "60", "positive integer minutes"),
+    ],
+)
+def test_validation_rejects_an_edited_rendered_allocation(
+    tmp_path: Path, field: str, value: int | str, message: str
+) -> None:
+    config = run_config.derive_resources(_template_config(tmp_path))
+    config["resources"]["allocation"][field] = value
+
+    with pytest.raises(ValueError, match=message):
+        run_config.validate_mn5_allocation(config)
+
+
 def test_validation_requires_a_rendered_allocation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="render the template first"):
         run_config.validate_mn5_allocation(_template_config(tmp_path))

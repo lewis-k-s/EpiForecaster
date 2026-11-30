@@ -634,7 +634,12 @@ def validate_mn5_allocation(workflow_config: dict[str, Any]) -> dict[str, Any]:
     limits, the runtime and the MPS clients.
     """
     kind = validate_workflow_contract(workflow_config)
-    allocation = workflow_config.get("resources", {}).get("allocation", {})
+    resources = workflow_config.get("resources")
+    if not isinstance(resources, dict) or not isinstance(
+        resources.get("allocation"), dict
+    ):
+        raise ValueError("Workflow config must define a resources.allocation mapping")
+    allocation = resources["allocation"]
     missing = [field for field in ALLOCATION_FIELDS if field not in allocation]
     if missing:
         raise ValueError(
@@ -650,6 +655,14 @@ def validate_mn5_allocation(workflow_config: dict[str, Any]) -> dict[str, Any]:
     qos = allocation["qos"]
     runtime = allocation["runtime"]
     mps_clients = allocation["mps_clients_per_gpu"]
+    if not isinstance(runtime, int) or isinstance(runtime, bool) or runtime <= 0:
+        raise ValueError(
+            f"resources.allocation.runtime must be positive integer minutes: {runtime!r}"
+        )
+    if allocation["account"] != ACCOUNT or allocation["nodes"] != 1:
+        raise ValueError(
+            f"resources.allocation must use account={ACCOUNT!r} and nodes=1"
+        )
     if partition in CPU_PREPROCESS_PARTITIONS:
         short, label, allowed_qos, max_cpus = CPU_PREPROCESS_PARTITIONS[partition]
         if kind != "preprocess":
@@ -679,6 +692,12 @@ def validate_mn5_allocation(workflow_config: dict[str, Any]) -> dict[str, Any]:
             f"resources.allocation.partition must be one of {supported}: {partition!r}"
         )
     else:
+        gpus = allocation["tasks"] // mps_clients
+        if allocation["gres"] != f"gpu:{gpus}":
+            raise ValueError(
+                f"resources.allocation.gres={allocation['gres']!r} does not match "
+                f"tasks / mps_clients_per_gpu = {gpus} GPUs"
+            )
         if qos not in ACC_QOS:
             raise ValueError(
                 f"Invalid MN5 ACC allocation: qos={qos!r} "
@@ -690,7 +709,6 @@ def validate_mn5_allocation(workflow_config: dict[str, Any]) -> dict[str, Any]:
                     f"acc_interactive allows at most {ACC_INTERACTIVE_MAX_RUNTIME} "
                     f"minutes; runtime={runtime}"
                 )
-            gpus = int(str(allocation["gres"]).removeprefix("gpu:"))
             if gpus > ACC_INTERACTIVE_MAX_GPUS:
                 raise ValueError(
                     f"acc_interactive allows at most {ACC_INTERACTIVE_MAX_GPUS} GPUs "
