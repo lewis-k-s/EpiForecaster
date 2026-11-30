@@ -13,12 +13,8 @@ from .transformer_backbone import TransformerBackbone
 from .mobility_gnn import MobilityDenseEncoder
 from .observation_heads import (
     ClinicalObservationHead,
-    CompositeObservationLoss,
     DelayKernel,
-    MAELoss,
-    MSELoss,
     SheddingConvolution,
-    UnscaledMSELoss,
     WastewaterObservationHead,
 )
 from .sir_rollforward import SIRRollForward
@@ -36,9 +32,4 @@ __all__ = [
     "SheddingConvolution",
     "ClinicalObservationHead",
     "WastewaterObservationHead",
-    # Loss classes
-    "MSELoss",
-    "MAELoss",
-    "UnscaledMSELoss",
-    "CompositeObservationLoss",
 ]
