@@ -158,7 +158,7 @@ def resolve_node_metrics_csv_path(
     """Resolve per-node metrics CSV path from experiment/run.
 
     This resolves the CSV written by eval_checkpoint with columns
-    node_id, mae, num_samples, which is used by plot_forecasts_from_csv.
+    target, node_id, mae, num_samples.
 
     Args:
         experiment_name: Name of the experiment

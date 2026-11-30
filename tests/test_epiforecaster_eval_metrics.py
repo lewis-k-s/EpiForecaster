@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from evaluation.losses import JointInferenceLoss
 from evaluation.metrics import TorchDistributionMetricAccumulator
-from evaluation.epiforecaster_eval import evaluate_loader
+from evaluation.eval_loop import evaluate_loader
 
 
 class _DummyLoader:

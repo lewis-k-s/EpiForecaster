@@ -26,9 +26,7 @@ from evaluation.baseline_models import (
     predict_with_varmax_fallback,
 )
 from evaluation.losses import get_loss_from_config
-from evaluation.epiforecaster_eval import (
-    build_loader_from_config,
-)
+from evaluation.loaders import build_loader_from_config
 from evaluation.granular_export import (
     GRANULAR_FIELDNAMES,
     _format_temporal_coord,

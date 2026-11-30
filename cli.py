@@ -549,11 +549,9 @@ def eval_epiforecaster(
         logging.getLogger("zarr").setLevel(logging.WARNING)
         logging.getLogger("numcodecs").setLevel(logging.WARNING)
 
-        from evaluation.epiforecaster_eval import (
-            eval_checkpoint,
-            select_nodes_by_loss,
-            generate_forecast_plots,
-        )
+        from evaluation.eval_loop import eval_checkpoint
+        from evaluation.selection import select_nodes_by_loss
+        from plotting.forecast_plots import generate_forecast_plots
 
         # Step 1: Evaluate (with config overrides if provided)
         eval_result = eval_checkpoint(
@@ -1043,12 +1041,10 @@ def plot_forecasts(
         logging.getLogger("zarr").setLevel(logging.WARNING)
         logging.getLogger("numcodecs").setLevel(logging.WARNING)
 
-        from evaluation.epiforecaster_eval import (
-            build_loader_from_config,
-            evaluate_loader,
-            generate_forecast_plots,
-            select_nodes_by_loss,
-        )
+        from evaluation.eval_loop import evaluate_loader
+        from evaluation.loaders import build_loader_from_config
+        from evaluation.selection import select_nodes_by_loss
+        from plotting.forecast_plots import generate_forecast_plots
         from evaluation.selection import (
             load_window_selection_specs_from_granular,
             select_windows_by_loss,
