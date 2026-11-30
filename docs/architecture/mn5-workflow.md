@@ -1,6 +1,6 @@
 # MN5 workflow architecture
 
-Status: walk 3, after loop 2 (derived allocation). Base `cb8e2c8`, branch
+Status: walk 4, after loop 3 (run plan and flags). Base `cb8e2c8`, branch
 `refactor/snakemake-workflow`.
 Update this file after each refactor in
 `docs/specs/snakemake-workflow-refactor.md`.
@@ -32,8 +32,8 @@ projected net deletion was too small.
 3. `snakemake_coordinator.sh` checks the allocation, takes the run lock and
    starts Snakemake in the SIF with `executor: local` and the host `srun`
    bound in.
-4. The `Snakefile` works out the paths of the workflow kind in one `if/elif`
-   on `workflow.kind`, makes one `StepBuilder` (`workflow/steps.py`) bound to
+4. The `Snakefile` gets the paths, active stages and terminal artifact from
+   `plan_run(config, RUN_ROOT)` (`scripts/workflow/run_plan.py`), makes one `StepBuilder` (`workflow/steps.py`) bound to
    the run, and includes the rule files. Each scientific rule asks the step
    builder for one named step shape: `gpu_step`, `cpu_step`, `dvc_step` or
    `worker_launch`. The builder makes the shell string
@@ -69,6 +69,11 @@ projected net deletion was too small.
   clients (and `partition`, `cpus_per_task` on a CPU partition). The golden
   `tests/golden/workflow_allocations.json` locks the derived allocation of
   every template.
+- `scripts/workflow/run_plan.py`: the layout of a run (loop 3). The
+  Snakefile builds it with the host run root; `run_support` builds it with
+  the run root it gets (`/workspace/run` in the container). The two flags
+  `evaluation.enabled` (train runs) and `preprocessing.promote` replace
+  `workflow.target`.
 - `workflow/steps.py`: step commands (loop 1). The golden test
   `tests/test_workflow_step_golden.py` locks every step command of 14 run
   cases; `UPDATE_WORKFLOW_GOLDEN=1` regenerates it when a change is intended.
@@ -78,9 +83,9 @@ projected net deletion was too small.
 | # | Candidate | Strength | Est. lines | MN5 risk |
 |---|---|---|---|---|
 | 1 | ~~Step builder~~ done in loop 1: −195 production lines, golden identical | Done | −195 | none |
-| 2 | Run plan: the path layout and kind table of a run, read by the Snakefile and `run_support` | Strong | −80 | low |
+| 2 | ~~Run plan~~ done in loop 3, with the flags of candidate 4: production +323 net, YAML −135 | Done | +323 | low |
 | 3 | ~~Derived allocation and lean templates~~ done in loop 2: −1303 YAML lines, Python about even | Done | −1303 YAML | none (dispatch unchanged) |
-| 4 | Promote flags in place of public targets; one promotion module | Strong (flags), Worth exploring (module) | −150 | medium-low |
+| 4 | Flags done in loop 3. Open: one promotion module for the three promotion bodies, and promotion names on disk | Worth exploring | −100 | medium-low |
 | 5 | One source contract per run in place of per-stage contracts | Worth exploring | −120 | medium (provenance layout) |
 | 6 | Ablation as a list of studies; one study-worker rule | Worth exploring | −150 | medium (output paths) |
 | 7 | One resume model (study progress owns exit 75; delete the dead wave loop) | Worth exploring | −60 | medium-high (close-out) |
@@ -124,6 +129,41 @@ attempt. Code uses "publish" for promotion.
 - `workflow.target` is now the largest remaining repeated field: 102
   templates write the default `train_evaluate`. Loop 3 removes it.
 - The ranking does not change: loop 3 (run plan with flags) is next.
+
+## Walk 4 notes (after loop 3)
+
+- The run plan grew the code: `run_plan.py` is 558 lines and the production
+  net is +323. The walk-1 estimate (−80) was wrong, because `run_support`
+  built far fewer of the Snakefile's paths than the walk assumed (only −25
+  lines there). The plan passes the deletion test (without it, the layout
+  copies come back in two places), but it is a data module: about nine
+  frozen path groups, with little behaviour. Treat it as the one layout
+  table, not as a deep module.
+- What the plan bought: the Snakefile's kind `if/elif` and `targets.smk` are
+  gone, `complete` rejects a terminal artifact that is not the plan's, and a
+  layout change now has one home.
+- Kind facts are still in four places: `run_plan.plan_run`,
+  `run_config` (`required_sections`, `_worker_count`, `derive_resources`, the
+  close-out field), the `WORKFLOW_KIND` rule gates in `studies.smk`, and the
+  per-stage config sections in `run_support.dependencies`. One kind table
+  (a frozen record per kind) read by all four is the next deepening step.
+  Because loop 3 added lines, require a measured net deletion before that
+  change starts.
+- Promotion still has three bodies (`publish_preprocessed_dataset`,
+  `retain_training_evidence`, `promote_artifacts`) and on-disk names
+  `publication/receipt.json`, `preprocessed_published.done`.
+- `dvc_workspace.DATA_MANIFEST` is a second copy of a plan path (a test
+  checks that they agree).
+- Test helpers that build configs now exist in four test files. Collect them
+  in one shared test module.
+
+### Ranking for the next loops
+
+1. Candidate 7, first part only: delete the dead wave loop and the worker
+   offset (safe; shell lines go away).
+2. One kind table (see above), with a net-deletion gate.
+3. Candidate 4 promotion module and on-disk promotion names.
+4. Candidates 5, 6 and 8 as before.
 
 ## Refactor order
 
