@@ -8,6 +8,7 @@ from typing import Any
 import pandas as pd
 
 from evaluation.selection_scores import compute_validation_selection_score
+from utils.targets import EVALUATION_TARGETS, TARGET_NAMES
 
 _TARGET_AGGREGATE_COLUMNS = [
     "model",
@@ -45,7 +46,6 @@ _TARGET_AGGREGATE_COLUMNS += [
 # validity rule as ``compute_validation_selection_score`` in the trainer.
 _PRIMARY_ENDPOINT_COLUMN = "mean_target_wis"
 _TARGET_AGGREGATE_COLUMNS.append(_PRIMARY_ENDPOINT_COLUMN)
-_ENDPOINT_HEADS = ("ww", "hosp", "cases", "deaths")
 # Run-level scores restricted to each manifest region set (``region_set_<name>_*``
 # test metrics): per-head pooled scores plus the set's equal-head WIS endpoint.
 _REGION_SET_PREFIX = "region_set_"
@@ -120,7 +120,7 @@ def _mean_target_wis(eval_metrics: dict[str, Any]) -> float:
             eval_metrics,
             observation_loss="wis",
             selection_metric="mean_target_wis",
-            required_heads=_ENDPOINT_HEADS,
+            required_heads=TARGET_NAMES,
         )
     except ValueError:
         return float("nan")
@@ -131,53 +131,25 @@ def build_main_model_target_aggregate(
     eval_metrics: dict[str, Any],
     model_name: str = "epiforecaster",
 ) -> pd.DataFrame:
-    target_to_keys = {
-        "hospitalizations": {
-            "mae": "mae_hosp_log1p_per_100k",
-            "rmse": "rmse_hosp_log1p_per_100k",
-            "r2": "r2_hosp_log1p_per_100k",
-            "observed_count": "observed_count_hosp",
-        },
-        "wastewater": {
-            "mae": "mae_ww_log1p_per_100k",
-            "rmse": "rmse_ww_log1p_per_100k",
-            "r2": "r2_ww_log1p_per_100k",
-            "observed_count": "observed_count_ww",
-        },
-        "cases": {
-            "mae": "mae_cases_log1p_per_100k",
-            "rmse": "rmse_cases_log1p_per_100k",
-            "r2": "r2_cases_log1p_per_100k",
-            "observed_count": "observed_count_cases",
-        },
-        "deaths": {
-            "mae": "mae_deaths_log1p_per_100k",
-            "rmse": "rmse_deaths_log1p_per_100k",
-            "r2": "r2_deaths_log1p_per_100k",
-            "observed_count": "observed_count_deaths",
-        },
-    }
-
     mean_target_wis = _mean_target_wis(eval_metrics)
     rows: list[dict[str, Any]] = []
     set_names = region_set_names(eval_metrics)
-    for target_name, key_map in target_to_keys.items():
+    for target in EVALUATION_TARGETS:
+        head = target.name
         row: dict[str, Any] = {
             "model": model_name,
-            "target": target_name,
+            "target": target.canonical_name,
             "folds": 1,
         }
         for metric_name in ["mae", "rmse", "r2", "observed_count"]:
-            value = _finite_or_nan(eval_metrics.get(key_map[metric_name]))
-            median, iqr = _median_and_iqr(value)
+            key = (
+                f"observed_count_{head}"
+                if metric_name == "observed_count"
+                else f"{metric_name}_{head}_log1p_per_100k"
+            )
+            median, iqr = _median_and_iqr(_finite_or_nan(eval_metrics.get(key)))
             row[f"{metric_name}_median"] = median
             row[f"{metric_name}_iqr"] = iqr
-        head = {
-            "hospitalizations": "hosp",
-            "wastewater": "ww",
-            "cases": "cases",
-            "deaths": "deaths",
-        }[target_name]
         for metric_name in _PROBABILISTIC_AGGREGATE_METRICS:
             key = f"{metric_name}_{head}"
             if metric_name in {"wis", "crps", "nll"} or metric_name.startswith(

@@ -37,7 +37,6 @@ from evaluation.pathway_metrics import (
     TorchLatentProtocolAccumulator,
 )
 from evaluation.target_scoring import (
-    CANONICAL_TARGET_NAMES,
     NodeStats,
     TargetScorer,
     build_target_forecast,
@@ -55,6 +54,7 @@ from utils.device import (
 )
 from utils.log_keys import CORE_EVAL_METRICS, build_eval_metric_key, build_loss_key
 from utils.sparsity_logging import log_sparsity_loss_correlation
+from utils.targets import EVALUATION_TARGETS, TARGETS_BY_NAME
 from utils.training_utils import drop_nowcast
 
 logger = logging.getLogger(__name__)
@@ -70,22 +70,11 @@ PER_HEAD_NODE_METRICS_FIELDNAMES = [
     "mae",
     "rmse",
 ]
-_DEFAULT_RELEVANT_SOURCE_MAPPING = {
-    "hosp": "hospitalization_flow",
-    "ww": "I",
-    "cases": "I",
-    "deaths": "death_flow",
-}
+_EVALUATION_HEADS = tuple(target.name for target in EVALUATION_TARGETS)
+_CANONICAL_TARGET_NAMES = tuple(target.canonical_name for target in EVALUATION_TARGETS)
 # Heads observed as weekly totals dated on the week start, by the daily latent
 # flow that the total accumulates.
 _WEEK_TOTAL_FLOW_SOURCES = {"hosp": "hospitalization_flow"}
-_ALLOWED_RELEVANT_SOURCES = {
-    "hosp": {"hospitalization_flow", "H"},
-    "ww": {"I", "infection_flow"},
-    "cases": {"I", "infection_flow"},
-    "deaths": {"death_flow", "D"},
-}
-
 # Latent flow compared with each observed count series for implied ascertainment.
 _ASCERTAINMENT_LATENT_FLOWS = {
     "cases": "infection_flow",
@@ -98,9 +87,11 @@ def _resolve_relevant_source_mapping(
     relevant_source_mapping: dict[str, str] | None,
 ) -> dict[str, str]:
     if relevant_source_mapping is None:
-        return dict(_DEFAULT_RELEVANT_SOURCE_MAPPING)
+        return {
+            target.name: target.default_latent_source for target in EVALUATION_TARGETS
+        }
 
-    expected_heads = set(CANONICAL_TARGET_NAMES)
+    expected_heads = set(_EVALUATION_HEADS)
     actual_heads = set(relevant_source_mapping)
     if actual_heads != expected_heads:
         raise ValueError(
@@ -110,7 +101,7 @@ def _resolve_relevant_source_mapping(
 
     resolved = dict(relevant_source_mapping)
     for head_name, source_name in resolved.items():
-        allowed_sources = _ALLOWED_RELEVANT_SOURCES[head_name]
+        allowed_sources = TARGETS_BY_NAME[head_name].latent_sources
         if source_name not in allowed_sources:
             raise ValueError(
                 f"Relevant source for {head_name!r} must be one of "
@@ -131,7 +122,7 @@ def _write_per_head_node_metrics_csv(
     with output_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv_lib.DictWriter(f, fieldnames=PER_HEAD_NODE_METRICS_FIELDNAMES)
         writer.writeheader()
-        for target in CANONICAL_TARGET_NAMES.values():
+        for target in _CANONICAL_TARGET_NAMES:
             target_stats = per_head_node_metrics.get(target, {})
             for node_id in sorted(target_stats):
                 stats = target_stats[node_id]
@@ -203,7 +194,7 @@ def _add_region_set_metrics(
                 set_metrics,
                 observation_loss="wis",
                 selection_metric="mean_target_wis",
-                required_heads=tuple(CANONICAL_TARGET_NAMES),
+                required_heads=_EVALUATION_HEADS,
             )
         except ValueError:
             mean_target_wis = float("nan")
@@ -369,10 +360,10 @@ def evaluate_loader(
         - node_mae_dict: Dictionary mapping target name -> node_id -> average MAE
     """
     logger.info(f"{split_name} evaluation started...")
-    if node_metrics_target not in CANONICAL_TARGET_NAMES.values():
+    if node_metrics_target not in _CANONICAL_TARGET_NAMES:
         raise ValueError(
             f"Unknown node_metrics_target {node_metrics_target!r}; expected one of "
-            f"{tuple(CANONICAL_TARGET_NAMES.values())}."
+            f"{_CANONICAL_TARGET_NAMES}."
         )
     resolved_relevant_sources = _resolve_relevant_source_mapping(
         relevant_source_mapping
@@ -444,7 +435,7 @@ def evaluate_loader(
             region_ids=region_ids,
             region_labels=region_labels,
         )
-        for head in CANONICAL_TARGET_NAMES
+        for head in _EVALUATION_HEADS
     }
 
     model_was_training = model.training
@@ -621,7 +612,7 @@ def evaluate_loader(
     target_scores = {head: scorer.finalize() for head, scorer in target_scorers.items()}
 
     per_head_node_metrics = {
-        CANONICAL_TARGET_NAMES[head]: score.node_stats
+        TARGETS_BY_NAME[head].canonical_name: score.node_stats
         for head, score in target_scores.items()
         if score.node_stats is not None
     }

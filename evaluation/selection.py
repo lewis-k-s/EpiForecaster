@@ -18,16 +18,14 @@ from torch.utils.data import DataLoader
 
 from models.epiforecaster import EpiForecaster
 from utils.device import prepare_batch_for_device
+from utils.targets import EVALUATION_TARGETS, TARGETS_BY_CANONICAL_NAME
 
 logger = logging.getLogger(__name__)
 
 # Global seeded RNG for reproducibility across evaluation/plotting
 _GLOBAL_RNG = np.random.default_rng(42)
-VALID_NODE_METRIC_TARGETS = (
-    "hospitalizations",
-    "wastewater",
-    "cases",
-    "deaths",
+VALID_NODE_METRIC_TARGETS = tuple(
+    target.canonical_name for target in EVALUATION_TARGETS
 )
 _QUARTILE_GROUP_NAMES = (
     "Q1 (Best MAE)",
@@ -286,29 +284,12 @@ def topk_target_nodes_by_mae(
     target_name: str = "hospitalizations",
 ) -> list[int]:
     """Compute top-k target node ids by average per-window MAE over the loader."""
-    target_to_prediction_key = {
-        "hospitalizations": "pred_hosp",
-        "wastewater": "pred_ww",
-        "cases": "pred_cases",
-        "deaths": "pred_deaths",
-    }
-    target_to_target_key = {
-        "hospitalizations": "hosp",
-        "wastewater": "ww",
-        "cases": "cases",
-        "deaths": "deaths",
-    }
-    target_to_mask_key = {
-        "hospitalizations": "hosp_mask",
-        "wastewater": "ww_mask",
-        "cases": "cases_mask",
-        "deaths": "deaths_mask",
-    }
     if target_name not in VALID_NODE_METRIC_TARGETS:
         raise ValueError(
             f"Unknown node metric target: {target_name!r}. "
             f"Expected one of {VALID_NODE_METRIC_TARGETS}."
         )
+    observation_target = TARGETS_BY_CANONICAL_NAME[target_name]
 
     device = next(model.parameters()).device
     forward_model = cast(EpiForecaster, model)
@@ -332,9 +313,9 @@ def topk_target_nodes_by_mae(
                     batch_data=batch,
                     region_embeddings=region_embeddings,
                 )
-                predictions = model_outputs.get(target_to_prediction_key[target_name])
-                targets = targets_dict.get(target_to_target_key[target_name])
-                mask = targets_dict.get(target_to_mask_key[target_name])
+                predictions = model_outputs.get(observation_target.prediction_key)
+                targets = targets_dict.get(observation_target.name)
+                mask = targets_dict.get(observation_target.mask_key)
                 if predictions is None or targets is None:
                     raise ValueError(
                         "topk_target_nodes_by_mae requires targets for "

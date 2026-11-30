@@ -32,13 +32,6 @@ from evaluation.pathway_metrics import (
 )
 from utils.training_utils import drop_nowcast
 
-# Observation head name to the canonical target name of node metrics.
-CANONICAL_TARGET_NAMES = {
-    "hosp": "hospitalizations",
-    "ww": "wastewater",
-    "cases": "cases",
-    "deaths": "deaths",
-}
 _RELEVANT_SOURCE_OUTPUT_KEYS = {
     "hospitalization_flow": "hospitalization_flow",
     "H": "H_trajectory",

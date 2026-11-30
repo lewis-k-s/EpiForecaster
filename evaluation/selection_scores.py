@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from utils.targets import TARGET_NAMES
+
 _TARGET_MAE_METRIC_KEYS = [
     "mae_ww_log1p_per_100k",
     "mae_hosp_log1p_per_100k",
@@ -79,7 +81,7 @@ def compute_validation_selection_score(
     *,
     observation_loss: str,
     selection_metric: str = "auto",
-    required_heads: tuple[str, ...] | list[str] = ("ww", "hosp", "cases", "deaths"),
+    required_heads: tuple[str, ...] | list[str] = TARGET_NAMES,
 ) -> tuple[float, str]:
     """Choose the checkpoint-selection score for the current observation loss."""
     if selection_metric != "auto":
