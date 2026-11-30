@@ -239,7 +239,7 @@ A training on the real dataset from initial weights.
 A training that samples synthetic and real scenarios together.
 
 **Resume**:
-Continuing a training from one of its own checkpoints, with its optimizer, learning-rate schedule, selection state and random state.
+Continuing a training from one of its own checkpoints, with its optimizer, learning-rate schedule, selection state and random state. An init checkpoint, in contrast, gives only weights to a new training.
 
 **Trial**:
 One training and evaluation of a campaign cell or of an HPO study's sampled configuration. A campaign cell may need several trials when trials fail.

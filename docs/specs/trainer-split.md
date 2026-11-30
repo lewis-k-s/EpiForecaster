@@ -213,6 +213,11 @@ use directly. The golden trace proves that behaviour does not change.
 
 - The golden trace passed with no change to the golden files, on the
   first run after the split.
+- After the PR opened, the golden files moved from indented JSON (31k lines)
+  to one line per record (`tests/golden/trainer/*.tsv`, 5.5k lines). The
+  repeated checkpoint config and optimizer states are digests of the same
+  normalized content. The JSON files generated on the base, put through the
+  new encoding, equal the new files record for record.
 - `utils/gradnorm_logging.py` is deleted. Only the trainer used it, and its
   helpers are now methods of `GradNormWeighting` (deletion test: the four
   thin helpers concentrate into one class).
