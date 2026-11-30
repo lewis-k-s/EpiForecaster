@@ -8,11 +8,8 @@ ablation:
   workers: 2
   trials_per_worker: 4
   closeout_signal_seconds: 300
-  timeout_s: 3300
   smoketest: true
 
 resources:
   allocation:
-    tasks: 2
-    gres: gpu:2
     runtime: 60

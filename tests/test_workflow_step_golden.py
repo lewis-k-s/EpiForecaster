@@ -36,33 +36,34 @@ HOST_PYTHON = re.compile(r"<HOST_BIN>/python3(?:\.\d+)?(?=\s|$)")
 SOURCE_ARGUMENT = re.compile(r" --source <SOURCE_ROOT>/\S+")
 
 
+def _template_config(name: str, tmp_path: Path) -> dict:
+    """Return the template with the run values of a render, before derivation."""
+    run_root = tmp_path / "run"
+    base = _workflow_config(run_root, REPO_ROOT)
+    config = run_config.load_template(TEMPLATES / name)
+    config["run"] = base["run"]
+    config["source"] = base["source"]
+    config["container"] = base["container"]
+    config["workflow"] = {
+        **{k: v for k, v in base["workflow"].items() if k != "kind"},
+        **config["workflow"],
+    }
+    config["dvc"] = {
+        "remote": base["dvc"]["remote"],
+        "cache": base["dvc"]["cache"],
+        **config["dvc"],
+    }
+    return config
+
+
 def _from_template(
     name: str, edit: Callable[[dict, Path], None] | None = None
 ) -> Callable[[Path], dict]:
     def build(tmp_path: Path) -> dict:
-        run_root = tmp_path / "run"
-        base = _workflow_config(run_root, REPO_ROOT)
-        template = run_config.load_template(TEMPLATES / name)
-        config = {
-            key: value
-            for key, value in template.items()
-            if key not in {"run", "source", "container"}
-        }
-        config["run"] = base["run"]
-        config["source"] = base["source"]
-        config["container"] = base["container"]
-        config["workflow"] = {
-            **{k: v for k, v in base["workflow"].items() if k != "kind"},
-            **template["workflow"],
-        }
-        config["dvc"] = {
-            "remote": base["dvc"]["remote"],
-            "cache": base["dvc"]["cache"],
-            **template["dvc"],
-        }
+        config = _template_config(name, tmp_path)
         if edit is not None:
             edit(config, tmp_path)
-        return config
+        return run_config.derive_resources(config)
 
     return build
 
@@ -87,12 +88,11 @@ def _preprocess_qa(config: dict, tmp_path: Path) -> None:
 
 
 def _ablation_suite(tmp_path: Path) -> dict:
-    config = _from_template("mn5_ablation.yaml")(tmp_path)
+    config = _template_config("mn5_ablation.yaml", tmp_path)
     config.pop("ablation")
     config["workflow"].update(kind="ablation_suite", target="ablation_suite")
     config["ablation_suite"] = {
         "closeout_signal_seconds": 1200,
-        "timeout_s": 6000,
         "studies": [
             {
                 "study_name": study_name,
@@ -116,7 +116,7 @@ def _ablation_suite(tmp_path: Path) -> dict:
         ],
     }
     config["resources"]["allocation"].update(qos="acc_debug", runtime=120)
-    return config
+    return run_config.derive_resources(config)
 
 
 # Case name -> (config builder, EPIFORECASTER_EXECUTION_MODE or None).

@@ -7,11 +7,8 @@ ablation:
   study_name: epiforecaster_ablation_default_smoke_v2
   workers: 2
   closeout_signal_seconds: 600
-  timeout_s: 6000
   smoketest: true
 
 resources:
   allocation:
-    tasks: 2
-    gres: gpu:2
     runtime: 110

@@ -1,10 +1,6 @@
 # Declarative paired-seed campaign. Workers coordinate its fixed identity matrix
 # through JournalStorage; Optuna never samples ablation design parameters.
 
-run: {}
-source: {}
-container: {}
-
 workflow:
   kind: ablation
   target: ablation
@@ -21,7 +17,6 @@ ablation:
   workers: 4
   # One-hour Slurm close-out is reserved for active trials and finalization.
   closeout_signal_seconds: 3600
-  timeout_s: 21600
   sampler_seed: 42
   smoketest: false
   recover_stale_running: true
@@ -29,11 +24,5 @@ ablation:
 
 resources:
   allocation:
-    account: bsc08
-    partition: acc
     qos: acc_bscls
-    nodes: 1
-    tasks: 4
-    cpus_per_task: 20
-    gres: gpu:4
     runtime: 420

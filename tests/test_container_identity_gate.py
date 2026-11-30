@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from scripts.workflow.run_config import (
+    derive_resources,
     load_template,
     parse_build_metadata,
     validate_mn5_allocation,
@@ -96,8 +97,7 @@ def test_every_workflow_template_passes_the_contract_and_allocation_checks() -> 
         ):
             continue
         try:
-            validate_workflow_contract(document)
-            validate_mn5_allocation(document)
+            validate_mn5_allocation(derive_resources(document))
         except Exception as error:  # noqa: BLE001
             pytest.fail(f"{path.name}: {error}")
         checked += 1

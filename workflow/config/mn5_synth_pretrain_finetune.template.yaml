@@ -6,10 +6,6 @@
 # data, seed, architecture, schedule, evaluation, and resources. Only the
 # experiment identity and pinned initialization checkpoint may differ.
 
-run: {}
-source: {}
-container: {}
-
 workflow:
   kind: train
   target: train_evaluate
@@ -39,11 +35,5 @@ evaluation:
 
 resources:
   allocation:
-    account: bsc08
-    partition: acc
     qos: acc_debug
-    nodes: 1
-    tasks: 1
-    cpus_per_task: 20
-    gres: gpu:1
     runtime: 60

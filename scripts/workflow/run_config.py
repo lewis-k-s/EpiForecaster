@@ -29,14 +29,23 @@ ALLOCATION_FIELDS = (
     "runtime",
     "mps_clients_per_gpu",
 )
+# Every run is charged to the project account and uses one node.
+ACCOUNT = "bsc08"
 # One MN5 ACC node grants 20 CPUs per GPU and has at most four GPUs.
+ACC_PARTITION = "acc"
+ACC_QOS = {"acc_bscls", "acc_debug", "acc_interactive"}
 ACC_CPUS_PER_GPU = 20
 ACC_MAX_GPUS = 4
+# acc_interactive has a 40-CPU ceiling and a two-hour limit.
+ACC_INTERACTIVE_MAX_GPUS = 2
+ACC_INTERACTIVE_MAX_RUNTIME = 120
+ABLATION_SUITE_WORKERS = 4
 # CPU-only preprocessing may run on one MN5 GPP node (112 cores) or on one
-# Nord4 main node (48 cores). Both clusters share the same GPFS.
+# Nord4 main node (48 cores). Both clusters share the same GPFS. The
+# dispatcher passes ``--gres=none``.
+CPU_GRES = "none"
 GPP_QOS = {"gp_bscls", "gp_debug"}
 GPP_MAX_CPUS_PER_TASK = 112
-GPP_GRES = "none"
 NORD4_QOS = {"bsc_ls", "debug"}
 NORD4_MAX_CPUS_PER_TASK = 48
 CPU_PREPROCESS_PARTITIONS = {
@@ -420,13 +429,6 @@ def validate_workflow_contract(workflow_config: dict[str, Any]) -> str:
                 "ablation.closeout_signal_seconds must be an integer of at least 60"
             )
         _require_stale_recovery(ablation, field="ablation")
-        timeout_s = ablation.get("timeout_s")
-        if (
-            not isinstance(timeout_s, int)
-            or isinstance(timeout_s, bool)
-            or timeout_s <= 0
-        ):
-            raise ValueError("ablation.timeout_s must be a positive integer")
     elif kind == "ablation_suite":
         suite = workflow_config["ablation_suite"]
         studies = suite.get("studies")
@@ -456,21 +458,17 @@ def validate_workflow_contract(workflow_config: dict[str, Any]) -> str:
             if (
                 not isinstance(workers, int)
                 or isinstance(workers, bool)
-                or workers != 4
+                or workers != ABLATION_SUITE_WORKERS
             ):
-                raise ValueError("Each ablation suite study must use four workers")
+                raise ValueError(
+                    f"Each ablation suite study must use {ABLATION_SUITE_WORKERS} "
+                    "workers"
+                )
         closeout = suite.get("closeout_signal_seconds")
         if not isinstance(closeout, int) or isinstance(closeout, bool) or closeout < 60:
             raise ValueError(
                 "ablation_suite.closeout_signal_seconds must be at least 60"
             )
-        timeout_s = suite.get("timeout_s")
-        if (
-            not isinstance(timeout_s, int)
-            or isinstance(timeout_s, bool)
-            or timeout_s <= 0
-        ):
-            raise ValueError("ablation_suite.timeout_s must be a positive integer")
     elif kind == "crossval":
         crossval = workflow_config["crossval"]
         for field in (
@@ -505,202 +503,218 @@ def validate_workflow_contract(workflow_config: dict[str, Any]) -> str:
     return kind
 
 
-def _validate_cpu_allocation(allocation: dict[str, Any], kind: str) -> dict[str, Any]:
-    """Validate a one-task CPU allocation (MN5 GPP or Nord4) for preprocessing.
+def _positive_int(value: object, *, field: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"{field} must be a positive integer")
+    return value
 
-    GPP grants memory per allocated CPU, so cpus_per_task sizes both the core
-    count and the memory of the step. A full 48-CPU Nord4 node is exclusive.
-    The dispatcher passes ``--gres=none``.
+
+def _worker_count(workflow_config: dict[str, Any], kind: str) -> int:
+    """Return the number of Slurm tasks that the workflow kind runs at once."""
+    if kind == "hpo":
+        return _positive_int(
+            workflow_config["optuna"].get("workers"), field="optuna.workers"
+        )
+    if kind == "ablation":
+        return _positive_int(
+            workflow_config["ablation"].get("workers"), field="ablation.workers"
+        )
+    if kind == "ablation_suite":
+        return ABLATION_SUITE_WORKERS
+    if kind == "crossval":
+        return min(workflow_config["crossval"]["folds"], ACC_MAX_GPUS)
+    return 1
+
+
+def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
+    """Return the template with its full allocation and ablation timeouts.
+
+    A template states only the choices: ``qos``, ``runtime``,
+    ``mps_clients_per_gpu`` (default 1) and, for a CPU partition, ``partition``
+    and ``cpus_per_task``. The account, the node and task counts, the CPUs per
+    task on ACC, the GPUs and the ablation ``timeout_s`` follow from these
+    choices, the workflow kind and its worker count. Render writes them into
+    the config, so later readers never derive them again.
     """
-    short, label, allowed_qos, max_cpus = CPU_PREPROCESS_PARTITIONS[
-        allocation["partition"]
-    ]
-    if kind != "preprocess":
-        raise ValueError(
-            f"{short} allocations are supported only for workflow.kind='preprocess'"
-        )
-    if "gres" in allocation or "gpu" in allocation or "gpus" in allocation:
-        raise ValueError(f"A {short} allocation must not request GPUs or gres")
-    expected = {"account": "bsc08", "nodes": 1, "tasks": 1}
-    mismatches = {
-        key: (allocation.get(key), value)
-        for key, value in expected.items()
-        if allocation.get(key) != value
-    }
-    qos = allocation.get("qos")
-    if qos not in allowed_qos:
-        mismatches["qos"] = (qos, " or ".join(sorted(allowed_qos)))
-    cpus = allocation.get("cpus_per_task")
-    if not isinstance(cpus, int) or isinstance(cpus, bool) or not 1 <= cpus <= max_cpus:
-        mismatches["cpus_per_task"] = (cpus, f"integer 1..{max_cpus}")
-    runtime = allocation.get("runtime")
-    if not isinstance(runtime, int) or isinstance(runtime, bool) or runtime <= 0:
-        mismatches["runtime"] = (runtime, "positive integer minutes")
-    if mismatches:
-        details = ", ".join(
-            f"{key}={actual!r} (expected {expected_value!r})"
-            for key, (actual, expected_value) in mismatches.items()
-        )
-        raise ValueError(f"Invalid {label} allocation: {details}")
-    if allocation.get("mps_clients_per_gpu", 1) != 1:
-        raise ValueError(f"A {short} allocation has no GPUs; MPS clients must be 1")
-    return {
-        field: (
-            GPP_GRES
-            if field == "gres"
-            else 1
-            if field == "mps_clients_per_gpu"
-            else allocation[field]
-        )
-        for field in ALLOCATION_FIELDS
-    }
-
-
-def validate_mn5_allocation(workflow_config: dict[str, Any]) -> dict[str, Any]:
-    """Validate the one-node allocation for the selected workflow kind.
-
-    ACC is the default for every kind. Preprocessing may instead use one GPP
-    or Nord4 main task, because it runs no GPU step.
-    """
-    resources = workflow_config.get("resources")
+    kind = validate_workflow_contract(template)
+    resources = template.get("resources")
     if not isinstance(resources, dict):
         raise ValueError("Workflow config must define a resources mapping")
-    allocation = resources.get("allocation")
-    if not isinstance(allocation, dict):
+    chosen = resources.get("allocation")
+    if not isinstance(chosen, dict):
         raise ValueError("Workflow config must define resources.allocation")
 
-    explicit_memory = sorted(
-        key for key in ("mem_mb", "mem_mb_per_cpu") if key in allocation
+    partition = chosen.get("partition", ACC_PARTITION)
+    cpu_partition = partition in CPU_PREPROCESS_PARTITIONS
+    choices = {"partition", "qos", "runtime", "mps_clients_per_gpu"}
+    if cpu_partition:
+        choices.add("cpus_per_task")
+    for field in chosen:
+        if field in ALLOCATION_FIELDS and field not in choices:
+            raise ValueError(
+                f"resources.allocation.{field} is derived at render; "
+                "remove it from the template"
+            )
+        if field not in choices:
+            raise ValueError(
+                f"resources.allocation.{field} is not an allocation choice; "
+                f"choose only {', '.join(sorted(choices))}"
+            )
+    runtime = _positive_int(chosen.get("runtime"), field="resources.allocation.runtime")
+    mps_clients = _positive_int(
+        chosen.get("mps_clients_per_gpu", 1),
+        field="resources.allocation.mps_clients_per_gpu",
     )
-    slurm_extra = str(allocation.get("slurm_extra", ""))
-    if re.search(r"--mem(?:-per-cpu)?(?:=|\s)", slurm_extra):
-        explicit_memory.append("slurm_extra")
-    if explicit_memory:
-        raise ValueError(
-            "resources.allocation must not request explicit memory: "
-            f"{', '.join(explicit_memory)}"
-        )
 
-    kind = validate_workflow_contract(workflow_config)
-    if allocation.get("partition") in CPU_PREPROCESS_PARTITIONS:
-        return _validate_cpu_allocation(allocation, kind)
-    if kind == "hpo":
-        workload = workflow_config.get("optuna")
-        workload_name = "optuna"
-    elif kind == "ablation":
-        workload = workflow_config.get("ablation")
-        workload_name = "ablation"
-    elif kind == "ablation_suite":
-        workload = {"workers": 4}
-        workload_name = "ablation_suite"
-    elif kind == "crossval":
-        folds = workflow_config["crossval"].get("folds")
-        workload = {"workers": min(folds, 4) if isinstance(folds, int) else folds}
-        workload_name = "crossval"
-    else:
-        workload = None
-        workload_name = kind
-
-    if workload is None and kind in {"hpo", "ablation"}:
-        raise ValueError(f"Workflow config must define a {workload_name} mapping")
-    expected_tasks = 1 if workload is None else workload.get("workers")
-    mps_clients = allocation.get("mps_clients_per_gpu", 1)
-    if (
-        not isinstance(mps_clients, int)
-        or isinstance(mps_clients, bool)
-        or mps_clients < 1
-    ):
-        raise ValueError(
-            "resources.allocation.mps_clients_per_gpu must be an integer of at least 1"
-        )
     if mps_clients > 1 and kind not in {"hpo", "ablation"}:
         raise ValueError(
             "resources.allocation.mps_clients_per_gpu > 1 is supported only for "
             "workflow.kind 'hpo' and 'ablation'"
         )
-    if (
-        not isinstance(expected_tasks, int)
-        or isinstance(expected_tasks, bool)
-        or expected_tasks < 1
-    ):
-        raise ValueError(f"{workload_name}.workers must be a positive integer")
-    # Without MPS, one worker owns one GPU. With K MPS clients per GPU, G GPUs
-    # host G * K workers that share the node's 20 CPUs per GPU.
-    if expected_tasks % mps_clients != 0:
-        raise ValueError(
-            f"{workload_name}.workers={expected_tasks} must be a multiple of "
-            f"resources.allocation.mps_clients_per_gpu={mps_clients}"
-        )
-    gpus = expected_tasks // mps_clients
-    if not 1 <= gpus <= ACC_MAX_GPUS:
-        raise ValueError(
-            f"{workload_name}.workers must be an integer between 1 and "
-            f"{ACC_MAX_GPUS * mps_clients} (workers / mps_clients_per_gpu GPUs)"
-        )
-    node_cpus = ACC_CPUS_PER_GPU * gpus
-    if node_cpus % expected_tasks != 0:
-        raise ValueError(
-            f"{node_cpus} CPUs cannot be split evenly across {expected_tasks} workers"
-        )
+    if cpu_partition:
+        tasks = 1
+        cpus_per_task = chosen.get("cpus_per_task")
+        gres = CPU_GRES
+    else:
+        # Without MPS, one worker owns one GPU. With K MPS clients per GPU, G
+        # GPUs host G * K workers that share the node's 20 CPUs per GPU.
+        tasks = _worker_count(template, kind)
+        if tasks % mps_clients != 0:
+            raise ValueError(
+                f"{tasks} workers must be a multiple of "
+                f"resources.allocation.mps_clients_per_gpu={mps_clients}"
+            )
+        gpus = tasks // mps_clients
+        if gpus > ACC_MAX_GPUS:
+            raise ValueError(
+                f"{tasks} workers need {gpus} GPUs; one ACC node has {ACC_MAX_GPUS}"
+            )
+        node_cpus = ACC_CPUS_PER_GPU * gpus
+        if node_cpus % tasks != 0:
+            raise ValueError(
+                f"{node_cpus} CPUs cannot be split evenly across {tasks} workers"
+            )
+        cpus_per_task = node_cpus // tasks
+        gres = f"gpu:{gpus}"
 
-    expected = {
-        "account": "bsc08",
-        "partition": "acc",
+    allocation = {
+        "account": ACCOUNT,
+        "partition": partition,
+        "qos": chosen.get("qos"),
         "nodes": 1,
-        "tasks": expected_tasks,
-        "cpus_per_task": node_cpus // expected_tasks,
-        "gres": f"gpu:{gpus}",
+        "tasks": tasks,
+        "cpus_per_task": cpus_per_task,
+        "gres": gres,
+        "runtime": runtime,
+        "mps_clients_per_gpu": mps_clients,
     }
-    mismatches = {
-        key: (allocation.get(key), value)
-        for key, value in expected.items()
-        if allocation.get(key) != value
-    }
-    runtime = allocation.get("runtime")
-    qos = allocation.get("qos")
-    if qos not in {"acc_bscls", "acc_debug", "acc_interactive"}:
-        mismatches["qos"] = (qos, "acc_bscls, acc_debug, or acc_interactive")
-    if qos == "acc_interactive" and gpus > 2:
-        mismatches["gres"] = (
-            allocation.get("gres"),
-            "at most 2 GPUs for acc_interactive's 40-CPU ceiling",
-        )
-    if qos == "acc_interactive" and isinstance(runtime, int) and runtime > 120:
-        mismatches["runtime"] = (
-            runtime,
-            "at most 120 minutes for acc_interactive",
-        )
-    if not isinstance(runtime, int) or isinstance(runtime, bool) or runtime <= 0:
-        mismatches["runtime"] = (runtime, "positive integer minutes")
-    if kind == "ablation":
-        ablation = workflow_config["ablation"]
-        expected_timeout_s = runtime * 60 - ablation["closeout_signal_seconds"]
-        if ablation["timeout_s"] != expected_timeout_s:
+    document = {**template, "resources": {**resources, "allocation": allocation}}
+    if kind in {"ablation", "ablation_suite"}:
+        section = dict(template[kind])
+        if "timeout_s" in section:
             raise ValueError(
-                "ablation.timeout_s must equal resources.allocation.runtime "
-                "minus ablation.closeout_signal_seconds"
+                f"{kind}.timeout_s is derived at render from the runtime and "
+                f"{kind}.closeout_signal_seconds; remove it from the template"
             )
-    if kind == "ablation_suite":
-        suite = workflow_config["ablation_suite"]
-        if suite["timeout_s"] != runtime * 60 - suite["closeout_signal_seconds"]:
+        section["timeout_s"] = runtime * 60 - section["closeout_signal_seconds"]
+        if section["timeout_s"] <= 0:
             raise ValueError(
-                "ablation_suite.timeout_s must equal allocation runtime minus closeout"
+                f"resources.allocation.runtime must exceed "
+                f"{kind}.closeout_signal_seconds"
             )
-    if mismatches:
-        details = ", ".join(
-            f"{key}={actual!r} (expected {expected_value!r})"
-            for key, (actual, expected_value) in mismatches.items()
-        )
-        raise ValueError(f"Invalid MN5 single-node ACC allocation: {details}")
-    if "gpu" in allocation or "gpus" in allocation:
+        document[kind] = section
+    return document
+
+
+def validate_mn5_allocation(workflow_config: dict[str, Any]) -> dict[str, Any]:
+    """Validate the allocation of a rendered config and return its fields.
+
+    Render derived the structure of the allocation. This checks the choices a
+    person can get wrong: the partition for the workflow kind, the QOS and its
+    limits, the runtime and the MPS clients.
+    """
+    kind = validate_workflow_contract(workflow_config)
+    resources = workflow_config.get("resources")
+    if not isinstance(resources, dict) or not isinstance(
+        resources.get("allocation"), dict
+    ):
+        raise ValueError("Workflow config must define a resources.allocation mapping")
+    allocation = resources["allocation"]
+    missing = [field for field in ALLOCATION_FIELDS if field not in allocation]
+    if missing:
         raise ValueError(
-            "resources.allocation must use gres='gpu:<tasks>', not gpu/gpus"
+            "resources.allocation lacks the derived fields "
+            f"{', '.join(missing)}; render the template first"
         )
-    return {
-        field: allocation[field]
-        for field in ALLOCATION_FIELDS
-        if field != "mps_clients_per_gpu"
-    } | {"mps_clients_per_gpu": mps_clients}
+    unknown = sorted(set(allocation) - set(ALLOCATION_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"resources.allocation has unknown fields: {', '.join(unknown)}"
+        )
+    partition = allocation["partition"]
+    qos = allocation["qos"]
+    runtime = allocation["runtime"]
+    mps_clients = allocation["mps_clients_per_gpu"]
+    if not isinstance(runtime, int) or isinstance(runtime, bool) or runtime <= 0:
+        raise ValueError(
+            f"resources.allocation.runtime must be positive integer minutes: {runtime!r}"
+        )
+    if allocation["account"] != ACCOUNT or allocation["nodes"] != 1:
+        raise ValueError(
+            f"resources.allocation must use account={ACCOUNT!r} and nodes=1"
+        )
+    if partition in CPU_PREPROCESS_PARTITIONS:
+        short, label, allowed_qos, max_cpus = CPU_PREPROCESS_PARTITIONS[partition]
+        if kind != "preprocess":
+            raise ValueError(
+                f"{short} allocations are supported only for workflow.kind='preprocess'"
+            )
+        if qos not in allowed_qos:
+            raise ValueError(
+                f"Invalid {label} allocation: qos={qos!r} "
+                f"(expected {' or '.join(sorted(allowed_qos))})"
+            )
+        cpus = allocation["cpus_per_task"]
+        if (
+            not isinstance(cpus, int)
+            or isinstance(cpus, bool)
+            or not 1 <= cpus <= max_cpus
+        ):
+            raise ValueError(
+                f"Invalid {label} allocation: cpus_per_task={cpus!r} "
+                f"(expected integer 1..{max_cpus})"
+            )
+        if mps_clients != 1:
+            raise ValueError(f"A {short} allocation has no GPUs; MPS clients must be 1")
+    elif partition != ACC_PARTITION:
+        supported = ", ".join(sorted({ACC_PARTITION, *CPU_PREPROCESS_PARTITIONS}))
+        raise ValueError(
+            f"resources.allocation.partition must be one of {supported}: {partition!r}"
+        )
+    else:
+        gpus = allocation["tasks"] // mps_clients
+        if allocation["gres"] != f"gpu:{gpus}":
+            raise ValueError(
+                f"resources.allocation.gres={allocation['gres']!r} does not match "
+                f"tasks / mps_clients_per_gpu = {gpus} GPUs"
+            )
+        if qos not in ACC_QOS:
+            raise ValueError(
+                f"Invalid MN5 ACC allocation: qos={qos!r} "
+                f"(expected {', '.join(sorted(ACC_QOS))})"
+            )
+        if qos == "acc_interactive":
+            if runtime > ACC_INTERACTIVE_MAX_RUNTIME:
+                raise ValueError(
+                    f"acc_interactive allows at most {ACC_INTERACTIVE_MAX_RUNTIME} "
+                    f"minutes; runtime={runtime}"
+                )
+            if gpus > ACC_INTERACTIVE_MAX_GPUS:
+                raise ValueError(
+                    f"acc_interactive allows at most {ACC_INTERACTIVE_MAX_GPUS} GPUs "
+                    f"(40-CPU ceiling); this run needs {gpus}"
+                )
+    return {field: allocation[field] for field in ALLOCATION_FIELDS}
 
 
 def source_snapshot_sha256(source_root: Path, paths: list[Path]) -> str:
@@ -834,10 +848,9 @@ def render_config(
     else:
         snapshot_template = snapshot_root / relative_template
 
-    document = load_template(snapshot_template)
+    document = derive_resources(load_template(snapshot_template))
 
     validate_code_data_separation(snapshot_root, paths, document)
-    validate_workflow_contract(document)
     validate_mn5_allocation(document)
     # Campaign init declarations need the snapshot; they fail here, before transfer.
     declared_inputs(document, snapshot_root)
