@@ -144,38 +144,25 @@ validate_dispatch_request() {
     echo "Dispatch request contains an invalid SHA-256 identity" >&2
     return 1
   fi
-  if [ "$PARTITION" = "gpp" ]; then
-    # CPU-only preprocessing: one task, memory scales with the CPU count.
-    if [ "$WORKFLOW_KIND" != "preprocess" ] \
-      || [ "$NODES" != "1" ] \
-      || [ "$TASKS" != "1" ] \
-      || [[ ! "$CPUS_PER_TASK" =~ ^[1-9][0-9]*$ ]] \
-      || [ "$CPUS_PER_TASK" -gt 112 ] \
-      || [ "$GRES" != "none" ] \
-      || [[ "$QOS" != gp_bscls && "$QOS" != gp_debug ]]; then
-      echo "Dispatch request violates the MN5 single-node GPP allocation contract" >&2
-      return 1
-    fi
-  elif [ "$PARTITION" = "main" ]; then
-    # CPU-only preprocessing on one Nord4 node (48 cores, shared GPFS).
-    if [ "$WORKFLOW_KIND" != "preprocess" ] \
-      || [ "$NODES" != "1" ] \
-      || [ "$TASKS" != "1" ] \
-      || [[ ! "$CPUS_PER_TASK" =~ ^[1-9][0-9]*$ ]] \
-      || [ "$CPUS_PER_TASK" -gt 48 ] \
-      || [ "$GRES" != "none" ] \
-      || [[ "$QOS" != bsc_ls && "$QOS" != debug ]]; then
-      echo "Dispatch request violates the Nord4 single-node allocation contract" >&2
-      return 1
-    fi
-  elif [ "$NODES" != "1" ] \
+  # Render resolved and validated the allocation against the partition and
+  # QOS limits in scripts/workflow/cluster.py. Here only its structure is
+  # checked: one node, and either one CPU task without GPUs or G GPUs that
+  # host G * K workers.
+  if [ "$NODES" != "1" ] \
     || [[ ! "$TASKS" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$CPUS_PER_TASK" =~ ^[1-9][0-9]*$ ]] \
-    || [[ ! "$MPS_CLIENTS_PER_GPU" =~ ^[1-9][0-9]*$ ]] \
-    || [[ ! "$GRES" =~ ^gpu:[1-4]$ ]] \
-    || [ "$TASKS" != "$((${GRES#gpu:} * MPS_CLIENTS_PER_GPU))" ] \
-    || [ "$((TASKS * CPUS_PER_TASK))" != "$((${GRES#gpu:} * 20))" ]; then
-    echo "Dispatch request violates the MN5 single-node allocation contract" >&2
+    || [[ ! "$MPS_CLIENTS_PER_GPU" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Dispatch request violates the single-node allocation contract" >&2
+    return 1
+  fi
+  if [ "$GRES" = "none" ]; then
+    if [ "$TASKS" != "1" ] || [ "$MPS_CLIENTS_PER_GPU" != "1" ]; then
+      echo "Dispatch request violates the CPU-only allocation contract" >&2
+      return 1
+    fi
+  elif [[ ! "$GRES" =~ ^gpu:[1-9][0-9]*$ ]] \
+    || [ "$TASKS" != "$((${GRES#gpu:} * MPS_CLIENTS_PER_GPU))" ]; then
+    echo "Dispatch request violates the GPU allocation contract" >&2
     return 1
   fi
   if ! [[ "$CLOSEOUT_SIGNAL_SECONDS" =~ ^[0-9]+$ ]]; then

@@ -321,10 +321,9 @@ def test_closeout_signal_reaches_clients_and_daemons_stop(tmp_path: Path) -> Non
 @pytest.mark.parametrize(
     ("workers", "cpus", "mps", "ntasks"),
     [
-        (8, 20, 4, "8"),  # cpus do not fit the 20-per-GPU contract
         (6, 5, 4, "6"),  # workers are not a multiple of K
-        (20, 4, 4, "20"),  # more than four GPUs
         (8, 5, 4, "4"),  # SLURM_NTASKS differs from the single MPS wave
+        (8, 0, 4, "8"),  # no CPUs per worker
     ],
 )
 def test_launcher_rejects_inconsistent_mps_requests(
