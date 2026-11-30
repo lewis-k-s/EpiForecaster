@@ -253,16 +253,74 @@ def _case_trace(case: str, tmp_path: Path) -> dict[str, Any]:
     raise ValueError(case)
 
 
+# A record longer than this is split into its items, so that the golden file
+# has one short line per record and a failure names the record that changed.
+LINE_LIMIT = 8000
+# Checkpoint entries that repeat in every checkpoint are kept as a digest of
+# their normalized content.
+DIGESTED_CHECKPOINT_KEYS = {
+    "config",
+    "optimizer_state_dict",
+    "scheduler_state_dict",
+    "gradnorm_controller_state_dict",
+    "gradnorm_optimizer_state_dict",
+}
+
+
+def _digest_checkpoints(value: Any) -> Any:
+    """Replace the repeated checkpoint entries of a trace by their digests."""
+    if not isinstance(value, dict):
+        return value
+    out: dict[str, Any] = {}
+    for key, item in value.items():
+        if key.endswith(".pt") and isinstance(item, dict):
+            item = {
+                name: (
+                    _text_digest(json.dumps(entry, sort_keys=True))
+                    if name in DIGESTED_CHECKPOINT_KEYS
+                    else entry
+                )
+                for name, entry in item.items()
+            }
+        out[key] = _digest_checkpoints(item)
+    return out
+
+
+def _flatten(value: Any, path: str, out: dict[str, str]) -> None:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    if len(encoded) <= LINE_LIMIT or not isinstance(value, (dict, list)) or not value:
+        out[path] = encoded
+        return
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, item in items:
+        _flatten(item, f"{path}/{key}", out)
+
+
+def _golden_lines(trace: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    _flatten(_digest_checkpoints(trace), "", out)
+    return out
+
+
 @pytest.mark.integration
 @pytest.mark.epiforecaster
 @pytest.mark.parametrize("case", ["fixed", "gradnorm", "resume"])
 def test_trainer_trace_matches_golden(case: str, tmp_path: Path) -> None:
     torch.use_deterministic_algorithms(True, warn_only=True)
-    trace = _case_trace(case, tmp_path)
-    encoded = json.dumps(trace, indent=1, sort_keys=True) + "\n"
-    golden = GOLDEN_DIR / f"{case}.json"
+    actual = _golden_lines(_case_trace(case, tmp_path))
+    golden = GOLDEN_DIR / f"{case}.tsv"
     if os.environ.get("UPDATE_TRAINER_GOLDEN") == "1":
         golden.parent.mkdir(parents=True, exist_ok=True)
-        golden.write_text(encoded)
+        golden.write_text(
+            "".join(f"{path}\t{value}\n" for path, value in sorted(actual.items()))
+        )
     assert golden.is_file(), f"missing golden file {golden}"
-    assert json.loads(encoded) == json.loads(golden.read_text())
+    expected = dict(
+        line.split("\t", 1) for line in golden.read_text().splitlines() if line
+    )
+    changed = sorted(
+        path
+        for path in expected.keys() | actual.keys()
+        if expected.get(path) != actual.get(path)
+    )
+    assert not changed, f"trace records differ from {golden.name}: {changed[:20]}"

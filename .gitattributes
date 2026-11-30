@@ -5,3 +5,4 @@ data/files/geo filter=lfs diff=lfs merge=lfs -text
 data/files/wastewater_biomarkers_icra.csv filter=lfs diff=lfs merge=lfs -text
 data/files/catalonia_holidays.csv filter=lfs diff=lfs merge=lfs -text
 data/files/vaccination_municipality.csv filter=lfs diff=lfs merge=lfs -text
+tests/golden/** linguist-generated=true
