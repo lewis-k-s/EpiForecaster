@@ -14,6 +14,7 @@ from typing import Any
 
 import yaml
 
+from scripts.workflow import cluster
 from scripts.workflow.dvc_workspace import read_pointer
 from scripts.workflow.pinned_inputs import bind_dirs, declared_inputs, run_inputs
 
@@ -29,29 +30,9 @@ ALLOCATION_FIELDS = (
     "runtime",
     "mps_clients_per_gpu",
 )
-# Every run is charged to the project account and uses one node.
-ACCOUNT = "bsc08"
-# One MN5 ACC node grants 20 CPUs per GPU and has at most four GPUs.
-ACC_PARTITION = "acc"
-ACC_QOS = {"acc_bscls", "acc_debug", "acc_interactive"}
-ACC_CPUS_PER_GPU = 20
-ACC_MAX_GPUS = 4
-# acc_interactive has a 40-CPU ceiling and a two-hour limit.
-ACC_INTERACTIVE_MAX_GPUS = 2
-ACC_INTERACTIVE_MAX_RUNTIME = 120
 ABLATION_SUITE_WORKERS = 4
-# CPU-only preprocessing may run on one MN5 GPP node (112 cores) or on one
-# Nord4 main node (48 cores). Both clusters share the same GPFS. The
-# dispatcher passes ``--gres=none``.
+# The dispatcher passes ``--gres=none`` to a partition without GPUs.
 CPU_GRES = "none"
-GPP_QOS = {"gp_bscls", "gp_debug"}
-GPP_MAX_CPUS_PER_TASK = 112
-NORD4_QOS = {"bsc_ls", "debug"}
-NORD4_MAX_CPUS_PER_TASK = 48
-CPU_PREPROCESS_PARTITIONS = {
-    "gpp": ("GPP", "MN5 single-node GPP", GPP_QOS, GPP_MAX_CPUS_PER_TASK),
-    "main": ("Nord4", "Nord4 single-node main", NORD4_QOS, NORD4_MAX_CPUS_PER_TASK),
-}
 # Schema 2 removed the workflow_target field.
 DISPATCH_REQUEST_SCHEMA_VERSION = 2
 RESEARCH_OUTPUT_FILES = (
@@ -543,7 +524,7 @@ def _worker_count(workflow_config: dict[str, Any], kind: str) -> int:
     if kind == "ablation_suite":
         return ABLATION_SUITE_WORKERS
     if kind == "crossval":
-        return min(workflow_config["crossval"]["folds"], ACC_MAX_GPUS)
+        return min(workflow_config["crossval"]["folds"], cluster.ACC.node.gpus)
     return 1
 
 
@@ -568,10 +549,11 @@ def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(chosen, dict):
         raise ValueError("Workflow config must define resources.allocation")
 
-    partition = chosen.get("partition", ACC_PARTITION)
-    cpu_partition = partition in CPU_PREPROCESS_PARTITIONS
+    partition = cluster.get_partition(
+        chosen.get("partition", cluster.DEFAULT_PARTITION.name)
+    )
     choices = {"partition", "qos", "runtime", "mps_clients_per_gpu"}
-    if cpu_partition:
+    if not partition.has_gpus:
         choices.add("cpus_per_task")
     for field in chosen:
         if field in ALLOCATION_FIELDS and field not in choices:
@@ -595,13 +577,13 @@ def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
             "resources.allocation.mps_clients_per_gpu > 1 is supported only for "
             "workflow.kind 'hpo' and 'ablation'"
         )
-    if cpu_partition:
+    if not partition.has_gpus:
         tasks = 1
         cpus_per_task = chosen.get("cpus_per_task")
         gres = CPU_GRES
     else:
         # Without MPS, one worker owns one GPU. With K MPS clients per GPU, G
-        # GPUs host G * K workers that share the node's 20 CPUs per GPU.
+        # GPUs host G * K workers that share the node's CPUs of those G GPUs.
         tasks = _worker_count(template, kind)
         if tasks % mps_clients != 0:
             raise ValueError(
@@ -609,11 +591,12 @@ def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
                 f"resources.allocation.mps_clients_per_gpu={mps_clients}"
             )
         gpus = tasks // mps_clients
-        if gpus > ACC_MAX_GPUS:
+        if gpus > partition.node.gpus:
             raise ValueError(
-                f"{tasks} workers need {gpus} GPUs; one ACC node has {ACC_MAX_GPUS}"
+                f"{tasks} workers need {gpus} GPUs; one {partition.label} node "
+                f"has {partition.node.gpus}"
             )
-        node_cpus = ACC_CPUS_PER_GPU * gpus
+        node_cpus = partition.node.cpus_per_gpu * gpus
         if node_cpus % tasks != 0:
             raise ValueError(
                 f"{node_cpus} CPUs cannot be split evenly across {tasks} workers"
@@ -622,8 +605,8 @@ def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
         gres = f"gpu:{gpus}"
 
     allocation = {
-        "account": ACCOUNT,
-        "partition": partition,
+        "account": cluster.ACCOUNT,
+        "partition": partition.name,
         "qos": chosen.get("qos"),
         "nodes": 1,
         "tasks": tasks,
@@ -684,61 +667,56 @@ def validate_mn5_allocation(workflow_config: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             f"resources.allocation.runtime must be positive integer minutes: {runtime!r}"
         )
-    if allocation["account"] != ACCOUNT or allocation["nodes"] != 1:
+    if allocation["account"] != cluster.ACCOUNT or allocation["nodes"] != 1:
         raise ValueError(
-            f"resources.allocation must use account={ACCOUNT!r} and nodes=1"
+            f"resources.allocation must use account={cluster.ACCOUNT!r} and nodes=1"
         )
-    if partition in CPU_PREPROCESS_PARTITIONS:
-        short, label, allowed_qos, max_cpus = CPU_PREPROCESS_PARTITIONS[partition]
-        if kind != "preprocess":
-            raise ValueError(
-                f"{short} allocations are supported only for workflow.kind='preprocess'"
-            )
-        if qos not in allowed_qos:
-            raise ValueError(
-                f"Invalid {label} allocation: qos={qos!r} "
-                f"(expected {' or '.join(sorted(allowed_qos))})"
-            )
-        cpus = allocation["cpus_per_task"]
-        if (
-            not isinstance(cpus, int)
-            or isinstance(cpus, bool)
-            or not 1 <= cpus <= max_cpus
-        ):
-            raise ValueError(
-                f"Invalid {label} allocation: cpus_per_task={cpus!r} "
-                f"(expected integer 1..{max_cpus})"
-            )
-        if mps_clients != 1:
-            raise ValueError(f"A {short} allocation has no GPUs; MPS clients must be 1")
-    elif partition != ACC_PARTITION:
-        supported = ", ".join(sorted({ACC_PARTITION, *CPU_PREPROCESS_PARTITIONS}))
+    partition = cluster.get_partition(allocation["partition"])
+    if not partition.allows_kind(kind):
+        kinds = " or ".join(map(repr, sorted(partition.workflow_kinds or ())))
         raise ValueError(
-            f"resources.allocation.partition must be one of {supported}: {partition!r}"
+            f"{partition.label} allocations are supported only for "
+            f"workflow.kind={kinds}"
         )
-    else:
+    limits = partition.get_qos(qos)
+    if runtime > limits.max_runtime_minutes:
+        raise ValueError(
+            f"{limits.name} allows at most {limits.max_runtime_minutes} minutes; "
+            f"runtime={runtime}"
+        )
+    if partition.has_gpus:
         gpus = allocation["tasks"] // mps_clients
         if allocation["gres"] != f"gpu:{gpus}":
             raise ValueError(
                 f"resources.allocation.gres={allocation['gres']!r} does not match "
                 f"tasks / mps_clients_per_gpu = {gpus} GPUs"
             )
-        if qos not in ACC_QOS:
+        if limits.max_gpus is not None and gpus > limits.max_gpus:
             raise ValueError(
-                f"Invalid MN5 ACC allocation: qos={qos!r} "
-                f"(expected {', '.join(sorted(ACC_QOS))})"
+                f"{limits.name} allows at most {limits.max_gpus} GPUs; "
+                f"this run needs {gpus}"
             )
-        if qos == "acc_interactive":
-            if runtime > ACC_INTERACTIVE_MAX_RUNTIME:
-                raise ValueError(
-                    f"acc_interactive allows at most {ACC_INTERACTIVE_MAX_RUNTIME} "
-                    f"minutes; runtime={runtime}"
-                )
-            if gpus > ACC_INTERACTIVE_MAX_GPUS:
-                raise ValueError(
-                    f"acc_interactive allows at most {ACC_INTERACTIVE_MAX_GPUS} GPUs "
-                    f"(40-CPU ceiling); this run needs {gpus}"
-                )
+    else:
+        cpus_per_task = allocation["cpus_per_task"]
+        max_cpus = partition.node.cpus
+        if (
+            not isinstance(cpus_per_task, int)
+            or isinstance(cpus_per_task, bool)
+            or not 1 <= cpus_per_task <= max_cpus
+        ):
+            raise ValueError(
+                f"Invalid {partition.label} allocation: cpus_per_task={cpus_per_task!r} "
+                f"(expected integer 1..{max_cpus})"
+            )
+        if mps_clients != 1:
+            raise ValueError(
+                f"A {partition.label} allocation has no GPUs; MPS clients must be 1"
+            )
+    cpus = allocation["cpus_per_task"] * allocation["tasks"]
+    if limits.max_cpus is not None and cpus > limits.max_cpus:
+        raise ValueError(
+            f"{limits.name} allows at most {limits.max_cpus} CPUs; this run needs {cpus}"
+        )
     return {field: allocation[field] for field in ALLOCATION_FIELDS}
 
 

@@ -136,6 +136,11 @@ preparation, transfer, submission, monitoring, or artifact inspection; it
 defines endpoint and allocation policy, while this repository's launcher and
 `docs/MN5_SNAKEMAKE.md` define the immutable workflow contract.
 
+Before you plan an allocation, read the node shapes and QOS limits in
+`scripts/workflow/cluster.py` (print them with
+`uv run python -m scripts.workflow.cluster`). That module is the only source of
+these facts in the code; change a limit there and nowhere else.
+
 > **WARNING**: Do not run configs in `configs/production_only/` locally. They require GPU cluster resources. See `configs/production_only/README.md`.
 
 ### Immutable Deployment and Artifact Model

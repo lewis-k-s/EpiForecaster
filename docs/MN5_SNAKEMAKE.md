@@ -54,6 +54,13 @@ Render also writes `ablation.timeout_s` and `ablation_suite.timeout_s` as
 `run`, `source` and `container` mappings are written by render; a template
 does not declare them.
 
+`scripts/workflow/cluster.py` holds the node shape of each partition and the
+limits of each QOS that runs may use. Render and validation read only this
+module, and validation rejects a runtime above the QOS wall-time limit. Print
+the facts with `uv run python -m scripts.workflow.cluster` before you plan an
+allocation. The shell scripts check only the structure of the resolved
+allocation.
+
 Templates use `acc_bscls`. Use `acc_debug` for any run that fits its two-hour
 limit: its QOS priority is 10000 against 100 for `acc_bscls`, but it holds one
 queued or running job per user. Pack many short runs into one `ablation`
@@ -75,7 +82,7 @@ resources:
   allocation:
     partition: gpp
     qos: gp_debug           # or gp_bscls
-    cpus_per_task: 48       # 1..112
+    cpus_per_task: 48       # 1..node CPUs (112 on GPP, 48 on Nord4 main)
     runtime: 90
 ```
 

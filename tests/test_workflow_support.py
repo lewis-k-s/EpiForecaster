@@ -1107,7 +1107,6 @@ def test_validation_requires_a_rendered_allocation(tmp_path: Path) -> None:
     ("change", "message"),
     [
         ({"qos": "gp_debug"}, "qos='gp_debug'"),
-        ({"partition": "gpu"}, "partition must be one of"),
         ({"qos": "acc_interactive", "runtime": 121}, "at most 120 minutes"),
         ({"qos": "acc_interactive"}, "at most 2 GPUs"),
     ],
@@ -1120,6 +1119,39 @@ def test_mn5_allocation_rejects_invalid_acc_choices(
 
     with pytest.raises(ValueError, match=re.escape(message)):
         run_config.validate_mn5_allocation(config)
+
+
+def test_render_rejects_an_unknown_partition(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="partition must be one of acc, gpp, main"):
+        run_config.derive_resources(_template_config(tmp_path, partition="gpu"))
+
+
+@pytest.mark.parametrize(
+    ("qos", "runtime"),
+    [("acc_bscls", 48 * 60 + 1), ("acc_debug", 121)],
+)
+def test_mn5_allocation_rejects_a_runtime_over_the_qos_limit(
+    tmp_path: Path, qos: str, runtime: int
+) -> None:
+    config = run_config.derive_resources(
+        _template_config(tmp_path, qos=qos, runtime=runtime)
+    )
+
+    with pytest.raises(ValueError, match=f"{qos} allows at most"):
+        run_config.validate_mn5_allocation(config)
+
+
+@pytest.mark.parametrize(
+    ("qos", "runtime"), [("acc_bscls", 48 * 60), ("acc_debug", 120)]
+)
+def test_mn5_allocation_accepts_the_qos_runtime_limit(
+    tmp_path: Path, qos: str, runtime: int
+) -> None:
+    config = run_config.derive_resources(
+        _template_config(tmp_path, qos=qos, runtime=runtime)
+    )
+
+    assert run_config.validate_mn5_allocation(config)["runtime"] == runtime
 
 
 def _gpp_preprocess_allocation(config: dict) -> None:
@@ -1167,6 +1199,7 @@ def test_mn5_allocation_accepts_cpu_only_gpp_preprocessing(tmp_path: Path) -> No
     [
         ({"cpus_per_task": 113}, "cpus_per_task=113"),
         ({"qos": "acc_bscls"}, "qos='acc_bscls'"),
+        ({"qos": "gp_debug", "runtime": 121}, "gp_debug allows at most 120 minutes"),
         ({"mps_clients_per_gpu": 2}, "MPS clients must be 1"),
     ],
 )
@@ -1220,6 +1253,7 @@ def test_mn5_allocation_accepts_cpu_only_nord4_preprocessing(tmp_path: Path) -> 
     [
         ({"cpus_per_task": 49}, "cpus_per_task=49"),
         ({"qos": "gp_bscls"}, "qos='gp_bscls'"),
+        ({"qos": "debug", "runtime": 121}, "debug allows at most 120 minutes"),
     ],
 )
 def test_mn5_nord4_allocation_rejects_invalid_choices(
@@ -2834,6 +2868,7 @@ def _make_remote_run_staging(
         "scripts/hpo/__init__.py",
         "scripts/hpo/campaign_init.py",
         "scripts/workflow/__init__.py",
+        "scripts/workflow/cluster.py",
         "scripts/workflow/dvc_workspace.py",
         "scripts/workflow/pinned_inputs.py",
         "scripts/workflow/run_config.py",

@@ -86,16 +86,14 @@ validate_arguments() {
     echo "MN5 parallel workflows require a positive worker count" >&2
     return 2
   fi
-  if [ "$MPS_CLIENTS_PER_GPU" -eq 1 ]; then
-    if [ "$CPUS_PER_TASK" != "20" ]; then
-      echo "MN5 parallel workflows require positive workers with 20 CPUs each" >&2
-      return 2
-    fi
-  elif [ $((WORKERS % MPS_CLIENTS_PER_GPU)) -ne 0 ] \
-    || [ $((WORKERS / MPS_CLIENTS_PER_GPU)) -gt 4 ] \
-    || ! [[ "$CPUS_PER_TASK" =~ ^[1-9][0-9]*$ ]] \
-    || [ $((WORKERS * CPUS_PER_TASK)) -ne $((20 * WORKERS / MPS_CLIENTS_PER_GPU)) ]; then
-    echo "MPS packing needs workers = GPUs * K (at most 4 GPUs) and 20 CPUs per GPU" >&2
+  # Render sized the workers to the node (scripts/workflow/cluster.py); the
+  # allocation check below compares them with what Slurm granted.
+  if ! [[ "$CPUS_PER_TASK" =~ ^[1-9][0-9]*$ ]]; then
+    echo "MN5 parallel workflows require a positive CPU count per worker" >&2
+    return 2
+  fi
+  if [ $((WORKERS % MPS_CLIENTS_PER_GPU)) -ne 0 ]; then
+    echo "MPS packing needs workers = GPUs * K" >&2
     return 2
   fi
 
@@ -105,7 +103,7 @@ validate_arguments() {
   fi
 }
 
-# Confirm that the containing allocation can host one 1-4 GPU worker wave.
+# Confirm that the containing allocation can host one worker wave.
 validate_allocation() {
   if [ "${SLURM_JOB_NUM_NODES:-}" != "1" ]; then
     echo "Expected one allocated ACC node, got ${SLURM_JOB_NUM_NODES:-unset}" >&2
@@ -113,8 +111,9 @@ validate_allocation() {
   fi
 
   if [ "$MPS_CLIENTS_PER_GPU" -eq 1 ]; then
-    if ! [[ "${SLURM_NTASKS:-}" =~ ^[1-4]$ ]]; then
-      echo "Expected SLURM_NTASKS in [1,4], got ${SLURM_NTASKS:-unset}" >&2
+    # One worker per GPU: the wave is as wide as the GPUs granted.
+    if ! [[ "${SLURM_NTASKS:-}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "Expected a positive SLURM_NTASKS, got ${SLURM_NTASKS:-unset}" >&2
       return 1
     fi
   elif [ "${SLURM_NTASKS:-}" != "$WORKERS" ]; then
