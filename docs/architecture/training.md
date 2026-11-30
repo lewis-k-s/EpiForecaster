@@ -84,9 +84,9 @@ its files were then removed; check out `1a4c94c` to run it again.
 | 2 | One evaluation entry point from config: `evaluate_split(config, model, loader, *, split, checkpoint, out_dir)` and `build_criterion(config, latent_scales)`. The trainer, `eval_checkpoint`, the CLI, `epiforecaster_eval` and `baseline_eval` each build the granular metadata, the region sets and the criterion in their own code | Strong | −80 | low |
 | 3 | `models/observation_heads.py`: delete the unused loss classes (lines 1721-1996, only re-exported) | Strong | −275 | none |
 | 4 | `observation_heads.py`: one kernel module for `DelayKernel` and `SheddingConvolution`, and one shared head core for the clinical and wastewater heads | Strong | −380 | medium (checkpoint keys) |
-| 5 | `scripts/hpo/ablation_worker.py`: one `trial_config(campaign, cell, ...)`; today the identity hash and the trained config are built in two ways. `_deep_merge` is defined twice, and the second definition shadows the first | Strong (correctness) | −60 | medium (reuse receipts) |
+| 5 | ~~One trial config~~: done with #7. `scripts/hpo/campaign.py` `trial_overrides` configures a campaign cell for validation, the identity hash and the trial; one `_deep_merge`. The identity hash now includes the cross-validation keys (identity version 2) | Done | +51 with #7 | reuse receipts of version 1 are rejected |
 | 6 | `evaluation/baseline_eval.py`: dead helpers, a pass-through, duplicated history extraction | Strong | −300 | low |
-| 7 | `ablation_worker.py`: a campaign module (`load_campaign` and the trial queue); removes the import of the trainer and optuna into `evaluation/ablation_probabilistic_analysis.py` | Worth exploring | ~0 | low |
+| 7 | ~~Campaign module~~: done. `scripts/hpo/campaign.py` holds the declaration, `load_campaign`, condition validation and the trial queue without Optuna or the trainer; the analysis modules import it | Done | see #5 | none |
 | 8 | `models/configs.py`: one config codec (`load`, `apply_overrides`, `from_dict`); `apply_overrides` drops `env` | Worth exploring | −100 | medium |
 | 9 | `data/epi_dataset.py`: a run graph context with one object for the 15 attributes that readers use | Worth exploring | −80 | medium |
 

@@ -391,6 +391,13 @@ A `reuse_receipt` is accepted record by record. A record is reused only when its
 dataset and region-embedding DVC hashes, SIF digest and hydrated training config
 hash equal those of the executing run, and its source bundle hash equals the
 run's or is listed in the campaign field `reuse.allow_code_identities`. The
+hydrated training config is the config that a trial of the campaign cell
+trains, including the cross-validation keys, with the init checkpoint SHA-256
+in place of its path. A record must also set
+`training_config_identity_version: 2`. Version 1 records hashed a config
+without `crossval_enabled`, `crossval_num_folds` and `crossval_manifest_path`.
+The worker rejects them with `training_config_identity_version_mismatch`;
+recompute their hash to reuse them. The
 worker writes the decision to `outputs/training/reuse_acceptance.json`;
 rejected identities are trained again. Failed or pruned
 historical attempts are retained, but completion requires no nonterminal attempt,

@@ -14,7 +14,7 @@ import yaml
 from data.crossval_manifest import load_manifest_region_sets
 from data.preprocess.zarr_layout import open_zarr_store
 from evaluation.granular_export import GRANULAR_KEY_COLUMNS
-from scripts.hpo.ablation_worker import AblationCampaign
+from scripts.hpo.campaign import AblationCampaign
 
 REQUIRED_HEADS = ("wastewater", "hospitalizations", "cases", "deaths")
 PROBABILISTIC_METRICS = ("wis", "crps", "nll", "abs_error")
