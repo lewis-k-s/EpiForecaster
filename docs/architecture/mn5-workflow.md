@@ -1,6 +1,6 @@
 # MN5 workflow architecture
 
-Status: walk 2, after loop 1 (step builder). Base `cb8e2c8`, branch
+Status: walk 3, after loop 2 (derived allocation). Base `cb8e2c8`, branch
 `refactor/snakemake-workflow`.
 Update this file after each refactor in
 `docs/specs/snakemake-workflow-refactor.md`.
@@ -15,7 +15,9 @@ projected net deletion was too small.
 
 1. `scripts/workflow/mn5_workflow.sh` runs on the Mac. `prepare`:
    - resolves and checks the SIF over SSH;
-   - calls `run_config render`, which writes the source snapshot, the
+   - calls `run_config render`, which derives the full allocation and the
+     ablation timeouts from the template's choices (`derive_resources`) and
+     writes the source snapshot, the
      rendered `config.yaml`, `.state/dispatch.tsv` and
      `.state/source-files.bin`;
    - checks the SIF build against `uv.lock`;
@@ -62,6 +64,11 @@ projected net deletion was too small.
 - `pinned_inputs.py`: pinned inputs (PR #17).
 - `dvc_workspace.py`: DVC pull and push (PR #18).
 - `attempts.py`: stage attempts.
+- `run_config.derive_resources`: the allocation of a run (loop 2). A
+  template declares only `qos`, `runtime`, the worker count and the MPS
+  clients (and `partition`, `cpus_per_task` on a CPU partition). The golden
+  `tests/golden/workflow_allocations.json` locks the derived allocation of
+  every template.
 - `workflow/steps.py`: step commands (loop 1). The golden test
   `tests/test_workflow_step_golden.py` locks every step command of 14 run
   cases; `UPDATE_WORKFLOW_GOLDEN=1` regenerates it when a change is intended.
@@ -72,7 +79,7 @@ projected net deletion was too small.
 |---|---|---|---|---|
 | 1 | ~~Step builder~~ done in loop 1: −195 production lines, golden identical | Done | −195 | none |
 | 2 | Run plan: the path layout and kind table of a run, read by the Snakefile and `run_support` | Strong | −80 | low |
-| 3 | Derived allocation and lean templates | Strong | −340 | none if rendered configs stay equal |
+| 3 | ~~Derived allocation and lean templates~~ done in loop 2: −1303 YAML lines, Python about even | Done | −1303 YAML | none (dispatch unchanged) |
 | 4 | Promote flags in place of public targets; one promotion module | Strong (flags), Worth exploring (module) | −150 | medium-low |
 | 5 | One source contract per run in place of per-stage contracts | Worth exploring | −120 | medium (provenance layout) |
 | 6 | Ablation as a list of studies; one study-worker rule | Worth exploring | −150 | medium (output paths) |
@@ -99,6 +106,24 @@ attempt. Code uses "publish" for promotion.
 - The ranking does not change. Loop 2 (candidate 3) is still the best next
   value: it does not depend on the rule files, and its proof is a parsed
   render comparison over every template.
+
+## Walk 3 notes (after loop 2)
+
+- The Python saving of loop 2 was small (net −5 plus new checks): the
+  derivation takes the space of the old comparison code. The win is in the
+  templates, which now state only choices.
+- The workflow kind is now switched on in `_worker_count`,
+  `derive_resources`, `validate_workflow_contract`, the Snakefile and
+  `run_support`. A kind table owned by the run plan (loop 3) is the place to
+  collect the kind facts: worker count, MPS support, required sections,
+  active stages and the terminal artifact.
+- Ablation suite studies still write `workers: 4` by hand, although render
+  knows the value. Fold this into candidate 6.
+- Test helpers that build a template config exist in three test files with
+  different meanings. Collect them in one shared test module.
+- `workflow.target` is now the largest remaining repeated field: 102
+  templates write the default `train_evaluate`. Loop 3 removes it.
+- The ranking does not change: loop 3 (run plan with flags) is next.
 
 ## Refactor order
 
