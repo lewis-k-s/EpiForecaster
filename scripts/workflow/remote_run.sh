@@ -126,7 +126,7 @@ validate_dispatch_request() {
     fi
   done
 
-  if [ "$SCHEMA_VERSION" != "1" ]; then
+  if [ "$SCHEMA_VERSION" != "2" ]; then
     echo "Unsupported dispatch request schema: $SCHEMA_VERSION" >&2
     return 1
   fi

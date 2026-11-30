@@ -43,7 +43,7 @@ if PLAN.training is not None:
             "--output {output:q} --compact > {log:q} 2>&1"
 
 
-    if TRAINING.evidence_retention == "dvc":
+    if TRAINING.evidence_record is not None:
         rule retain_training_evidence:
             input:
                 provenance=str(TRAINING.provenance),
@@ -58,7 +58,7 @@ if PLAN.training is not None:
                     "--model-root",
                     STEPS.container_path(TRAINING.model_root),
                     mode="push",
-                    promotion_root=str(RUN_ROOT / "evidence"),
+                    promotion_root=str(TRAINING.evidence_root),
                 )
             shell:
                 "{params.command} > {log:q} 2>&1"

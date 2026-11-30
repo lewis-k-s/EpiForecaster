@@ -51,6 +51,7 @@ from scripts.workflow.run_config import validate_workflow_contract
 from scripts.workflow.run_plan import (
     FOLD_EXPERIMENT_NAME,
     FOLD_MODEL_ID,
+    EvaluationOptions,
     RunPlan,
     evaluation_paths,
     plan_run,
@@ -231,7 +232,7 @@ def prepare_run(config_path: Path, source_root: Path, run_root: Path) -> Path:
     config_sha256 = sha256_file(config_path)
     dispatch_path = run.dispatch_request
     dispatch_digest_path = run.dispatch_digest
-    publication_path = run.published
+    publication_path = run.bundle_ready
     for required in (dispatch_path, dispatch_digest_path, publication_path):
         if not required.is_file() or required.is_symlink():
             raise FileNotFoundError(f"Published run contract is missing: {required}")
@@ -585,7 +586,7 @@ def evaluate_crossval_fold(
     """Evaluate the exact checkpoint emitted by one cross-validation fold."""
     config = load_yaml(config_path)
     options = config["crossval"]
-    _crossval_fold_config(config, fold)
+    fold_config = _crossval_fold_config(config, fold)
     fold_paths = plan_run(config, run_root).crossval.fold(f"{fold:03d}")
     fold_root = fold_paths.root
     fold_config_path = fold_paths.config
@@ -655,7 +656,7 @@ def evaluate_crossval_fold(
     )
     artifacts = {
         fold_root / path.relative_to(attempt): path
-        for path in (attempt / "outputs/evaluation").rglob("*")
+        for path in plan_run(fold_config, attempt).evaluation.directory.rglob("*")
         if path.is_file()
     }
     artifacts[fold_manifest] = attempt_manifest
@@ -677,7 +678,7 @@ def finalize_crossval(config_path: Path, run_root: Path) -> Path:
     options = config["crossval"]
     folds = int(options["folds"])
     paths = plan_run(config, run_root).crossval
-    split = paths.split
+    split = str(config["evaluation"]["split"])
     fold_rows: list[dict[str, Any]] = []
     fold_records: list[dict[str, Any]] = []
 
@@ -1332,7 +1333,9 @@ def evaluate_best(
     granular: bool,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
-    paths = evaluation_paths(output_dir, split, granular=granular)
+    paths = evaluation_paths(
+        output_dir, EvaluationOptions(split, granular, research_outputs=False)
+    )
     summary_path = paths.summary
     node_metrics_path = paths.node_metrics
     command = [
@@ -1450,7 +1453,7 @@ def evaluate_research_model(
     if restore_attempt(attempts, identity, run_root):
         return planned.manifest
     attempt = new_attempt(attempts)
-    output = attempt / "outputs/evaluation"
+    output = plan_run(workflow_config, attempt).evaluation.directory
     selection_manifest = evaluate_best(checkpoint_path, output, "val", overrides, True)
     shutil.copy2(selection_manifest, output / "selection_evaluation_manifest.json")
     evaluate_best(checkpoint_path, output / "calibration", "test", overrides, True)
@@ -1842,7 +1845,7 @@ def cleanup_study_checkpoints(config_path: Path, run_root: Path) -> Path:
     if sha256_file(selected_checkpoint) != expected_sha256:
         raise ValueError("Selected checkpoint changed before HPO cleanup")
     deleted = delete_losing_trial_checkpoints(
-        paths.study_trials_root, selected_trial_dir
+        paths.trials_root / str(config["optuna"]["study_name"]), selected_trial_dir
     )
     marker = paths.checkpoints_cleaned
     write_json(
@@ -1969,7 +1972,12 @@ def retain_training_evidence(
     experiment_name = str(training["experiment_name"])
     model_id = str(training["model_id"])
     paths = plan_run(config, run_root).training
-    destination = paths.evidence_root
+    if paths.evidence_record is None:
+        raise ValueError(
+            "Training evidence retention requires "
+            "provenance.training_evidence_retention: dvc"
+        )
+    destination = paths.evidence_record.parent
     if destination.exists():
         raise FileExistsError(
             "Training evidence destination already exists and will not be "

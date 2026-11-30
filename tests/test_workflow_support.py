@@ -52,7 +52,10 @@ def _training_paths(config: dict, run_root: Path) -> tuple[Path, Path]:
     """Return the checkpoint and the model root of a train config."""
     training = config["training"]
     paths = run_plan.training_paths(
-        run_root, training["experiment_name"], training["model_id"]
+        run_root,
+        training["experiment_name"],
+        training["model_id"],
+        retain_evidence=False,
     )
     return paths.checkpoint, paths.model_root
 
@@ -269,8 +272,10 @@ def _workflow_config(run_root: Path, source_root: Path) -> dict:
             "enabled": True,
             "split": "test",
             "granular": False,
+            "research_outputs": False,
             "overrides": [],
         },
+        "provenance": {"training_evidence_retention": "run"},
         "promotion": {"root": str(run_root / "promoted")},
         "resources": resources,
     }
@@ -284,7 +289,7 @@ def _write_published_run_contract(
     state = run_root / ".state"
     state.mkdir(parents=True, exist_ok=True)
     dispatch = state / "dispatch.tsv"
-    dispatch.write_text("schema_version\t1\n")
+    dispatch.write_text("schema_version\t2\n")
     dispatch_sha256 = run_support.sha256_file(dispatch)
     (state / "dispatch.tsv.sha256").write_text(f"{dispatch_sha256}  dispatch.tsv\n")
     (state / "published.done").write_text(
@@ -678,6 +683,7 @@ def test_evaluation_resolves_pinned_checkpoint_in_runtime_run_namespace(
                     "split": "test",
                     "overrides": [],
                     "granular": True,
+                    "research_outputs": False,
                 },
             }
         )
@@ -1597,7 +1603,7 @@ def test_finalize_crossval_validates_folds_and_aggregates_scalar_metrics(
             "model_seed": 42,
             "split_manifest": str(split_manifest),
         },
-        "evaluation": {"split": "test"},
+        "evaluation": {"split": "test", "granular": False, "research_outputs": False},
     }
     config_path = run_root / "config.yaml"
     config_path.parent.mkdir(parents=True)
@@ -1673,7 +1679,13 @@ def test_crossval_fold_builds_isolated_train_evaluate_config(
             "max_batches": 2,
             "overrides": ["training.compile=false"],
         },
-        "evaluation": {"split": "test", "granular": False, "overrides": []},
+        "evaluation": {
+            "split": "test",
+            "granular": False,
+            "research_outputs": False,
+            "overrides": [],
+        },
+        "provenance": {"training_evidence_retention": "run"},
     }
     config_path = run_root / "config.yaml"
     config_path.parent.mkdir(parents=True)
@@ -1799,6 +1811,7 @@ def test_retain_training_evidence_publishes_one_dvc_directory(
                 "run": {"id": "run-1"},
                 "workflow": {"kind": "train"},
                 "evaluation": {"enabled": False},
+                "provenance": {"training_evidence_retention": "dvc"},
                 "training": {
                     "experiment_name": "single",
                     "model_id": "model",
@@ -2344,6 +2357,7 @@ def test_train_model_records_deterministic_checkpoint(
     config = {
         "workflow": {"kind": "train"},
         "evaluation": {"enabled": False},
+        "provenance": {"training_evidence_retention": "run"},
         "training": {
             "base_config": "configs/train.yaml",
             "experiment_name": "single",
@@ -2406,6 +2420,7 @@ def test_train_model_uses_validated_pinned_initialization_checkpoint(
     config = {
         "workflow": {"kind": "train"},
         "evaluation": {"enabled": False},
+        "provenance": {"training_evidence_retention": "run"},
         "training": {
             "base_config": "configs/train.yaml",
             "experiment_name": "fine-tune",
@@ -2461,6 +2476,7 @@ def _resume_training_run(
     config = {
         "workflow": {"kind": "train"},
         "evaluation": {"enabled": False},
+        "provenance": {"training_evidence_retention": "run"},
         "training": {
             "base_config": "configs/train.yaml",
             "experiment_name": "pretrain",

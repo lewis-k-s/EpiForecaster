@@ -8,7 +8,7 @@ relative layout is the same for both.
 The plan reads only the config and the campaign files that the config names.
 It does not touch the run root. It must not import the scientific stack
 (numpy, pandas, torch or `evaluation`), because the Snakefile loads it at parse
-time.
+time. Render writes every default that the plan reads.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import yaml
 
 from scripts.workflow.pinned_inputs import run_inputs
 from scripts.workflow.run_config import (
-    ABLATION_SUITE_WORKERS,
     RESEARCH_OUTPUT_FILES,
     preprocessing_dataset_name,
     workflow_kind,
@@ -61,7 +60,8 @@ class RunPaths:
     source_file_list: Path
     dispatch_request: Path
     dispatch_digest: Path
-    published: Path
+    # The marker that the bundle is installed (`.state/published.done`).
+    bundle_ready: Path
     prepared: Path
     manifest: Path
     data_staged: Path
@@ -78,7 +78,7 @@ class RunPaths:
             source_file_list=state / "source-files.bin",
             dispatch_request=state / "dispatch.tsv",
             dispatch_digest=state / "dispatch.tsv.sha256",
-            published=state / "published.done",
+            bundle_ready=state / "published.done",
             prepared=state / "prepared.done",
             manifest=root / "manifest.yaml",
             data_staged=state / "data_staged.done",
@@ -90,23 +90,19 @@ class RunPaths:
 
 @dataclass(frozen=True)
 class TrainingPaths:
-    """One trained model and its evidence."""
+    """One trained model and its evidence.
+
+    `evidence_record` is `None` unless the run retains its training evidence
+    in DVC. The DVC push then has its root at `evidence_root`.
+    """
 
     model_root: Path
     checkpoint: Path
     manifest: Path
     provenance: Path
     evidence_root: Path
-    evidence_record: Path
-    evidence_retention: str
+    evidence_record: Path | None
     done: Path
-
-    @property
-    def evidence_terminal(self) -> Path:
-        """The last training artifact: the DVC record or the provenance."""
-        if self.evidence_retention == "dvc":
-            return self.evidence_record
-        return self.provenance
 
 
 def training_paths(
@@ -114,21 +110,42 @@ def training_paths(
     experiment_name: object,
     model_id: object,
     *,
-    evidence_retention: str = "run",
+    retain_evidence: bool,
 ) -> TrainingPaths:
     experiment = safe_component(experiment_name, field="training.experiment_name")
     model = safe_component(model_id, field="training.model_id")
     model_root = run_root / "outputs/training" / experiment / model
-    evidence_root = run_root / "evidence/training" / experiment / model
+    evidence_root = run_root / "evidence"
     return TrainingPaths(
         model_root=model_root,
         checkpoint=model_root / "checkpoints/best_model.pt",
         manifest=model_root / "training_manifest.json",
         provenance=model_root / "training_provenance.json",
         evidence_root=evidence_root,
-        evidence_record=evidence_root / "retention.json",
-        evidence_retention=evidence_retention,
+        evidence_record=(
+            evidence_root / "training" / experiment / model / "retention.json"
+            if retain_evidence
+            else None
+        ),
         done=run_root / ".state/training.done",
+    )
+
+
+@dataclass(frozen=True)
+class EvaluationOptions:
+    """The evaluation settings that decide the evaluation artifacts."""
+
+    split: str
+    granular: bool
+    research_outputs: bool
+
+
+def _evaluation_options(config: dict[str, Any]) -> EvaluationOptions:
+    evaluation = config["evaluation"]
+    return EvaluationOptions(
+        split=str(evaluation["split"]),
+        granular=bool(evaluation["granular"]),
+        research_outputs=bool(evaluation["research_outputs"]),
     )
 
 
@@ -142,11 +159,8 @@ class EvaluationPaths:
     """
 
     directory: Path
-    split: str
     summary: Path
     node_metrics: Path
-    per_head_metrics: Path
-    granular: Path
     manifest: Path
     done: Path
     required: tuple[Path, ...]
@@ -157,35 +171,29 @@ class EvaluationPaths:
 
 def evaluation_paths(
     directory: Path,
-    split: str,
+    options: EvaluationOptions,
     *,
-    granular: bool,
-    research_outputs: bool = False,
     checkpoint: Path | None = None,
     prerequisites: tuple[Path, ...] = (),
 ) -> EvaluationPaths:
+    split = options.split
     summary = directory / f"{split}_summary.json"
     node_metrics = directory / f"{split}_node_metrics.csv"
-    per_head_metrics = directory / f"{split}_node_metrics_per_head.csv"
-    granular_path = directory / f"{split}_granular.parquet"
     required = (
         summary,
         node_metrics,
-        per_head_metrics,
-        *((granular_path,) if granular else ()),
+        directory / f"{split}_node_metrics_per_head.csv",
+        *((directory / f"{split}_granular.parquet",) if options.granular else ()),
     )
     research = (
         tuple(directory / name for name in RESEARCH_OUTPUT_FILES)
-        if research_outputs
+        if options.research_outputs
         else ()
     )
     return EvaluationPaths(
         directory=directory,
-        split=split,
         summary=summary,
         node_metrics=node_metrics,
-        per_head_metrics=per_head_metrics,
-        granular=granular_path,
         manifest=directory / "evaluation_manifest.json",
         done=directory / ".done",
         required=required,
@@ -195,41 +203,19 @@ def evaluation_paths(
     )
 
 
-def _configured_evaluation(
-    config: dict[str, Any],
-    directory: Path,
-    *,
-    checkpoint: Path | None = None,
-    prerequisites: tuple[Path, ...] = (),
-) -> EvaluationPaths:
-    evaluation = config["evaluation"]
-    return evaluation_paths(
-        directory,
-        str(evaluation.get("split", "test")),
-        granular=bool(evaluation.get("granular", False)),
-        research_outputs=bool(evaluation.get("research_outputs", False)),
-        checkpoint=checkpoint,
-        prerequisites=prerequisites,
-    )
-
-
 @dataclass(frozen=True)
 class HpoPaths:
     """The Optuna study, the selected model and its promotion."""
 
-    study_name: str
-    workers: int
     journal: Path
     workers_complete: Path
     trials_root: Path
-    study_trials_root: Path
     study_summary: Path
     best_config: Path
     best_model: Path
     selection: Path
     promoted: Path
     checkpoints_cleaned: Path
-    promotion_root: Path
 
 
 @dataclass(frozen=True)
@@ -237,7 +223,6 @@ class AblationStudyPaths:
     """One ablation study: its journal, its analysis and its markers."""
 
     name: str
-    campaign: str
     journal: Path
     workers_done: Path
     output_dir: Path
@@ -246,44 +231,41 @@ class AblationStudyPaths:
     done: Path
 
 
-def ablation_required_outputs(output_dir: Path, *, analysis: bool) -> tuple[Path, ...]:
-    """The analysis files that a finished ablation study must have.
+def ablation_study_paths(
+    run_root: Path, name: str, *, suite: bool, analysis: bool = False
+) -> AblationStudyPaths:
+    """The paths of one ablation study.
 
-    A campaign that declares `analysis` gets the probabilistic full-coverage
-    outputs. `finalize-ablation` validates the declaration itself.
+    A study of an ablation suite has its own output directory and markers.
+    The Snakefile calls this with the name `{study}` to get the wildcard
+    patterns of the suite rules. A campaign that declares `analysis` gets the
+    probabilistic full-coverage outputs; `finalize-ablation` validates the
+    declaration itself.
     """
-    if analysis:
-        names = ("campaign_completeness_manifest.csv", "condition_scorecard.csv")
+    output_dir = run_root / "outputs/ablation_analysis"
+    if suite:
+        output_dir = output_dir / name
+        workers_done = run_root / ".state/ablation_suite" / f"{name}.workers.done"
+        done = run_root / ".state/ablation_suite" / f"{name}.done"
     else:
-        names = (
+        workers_done = run_root / ".state/workers_complete.done"
+        done = run_root / ".state/ablation.done"
+    if analysis:
+        required = ("campaign_completeness_manifest.csv", "condition_scorecard.csv")
+    else:
+        required = (
             "seed_coverage_report.csv",
             "ablation_run_context.csv",
             "ablation_metrics_aggregated.csv",
         )
-    return tuple(output_dir / name for name in names)
-
-
-def suite_study_paths(
-    run_root: Path,
-    name: str,
-    campaign: str = "",
-    required: tuple[Path, ...] = (),
-) -> AblationStudyPaths:
-    """The paths of one ablation suite study.
-
-    The Snakefile calls this with the name `{study}` to get the wildcard
-    patterns of the suite rules.
-    """
-    output_dir = run_root / "outputs/ablation_analysis" / name
     return AblationStudyPaths(
         name=name,
-        campaign=campaign,
         journal=run_root / "optuna" / f"{name}.journal",
-        workers_done=run_root / ".state/ablation_suite" / f"{name}.workers.done",
+        workers_done=workers_done,
         output_dir=output_dir,
         manifest=output_dir / "ablation_manifest.json",
-        required=required,
-        done=run_root / ".state/ablation_suite" / f"{name}.done",
+        required=tuple(output_dir / file_name for file_name in required),
+        done=done,
     )
 
 
@@ -291,7 +273,6 @@ def suite_study_paths(
 class AblationPaths:
     """The studies of an ablation run, or of an ablation suite."""
 
-    workers: int
     studies: tuple[AblationStudyPaths, ...]
     suite_manifest: Path | None
 
@@ -323,21 +304,20 @@ class CrossvalFoldPaths:
 class CrossvalPaths:
     """The folds and the aggregate of a cross-validation run."""
 
-    campaign_id: str
     fold_ids: tuple[str, ...]
     output_dir: Path
     fold_metrics: Path
     aggregate_metrics: Path
     manifest: Path
     done: Path
-    split: str
-    granular: bool
-    research_outputs: bool
+    evaluation: EvaluationOptions
 
     def fold(self, fold_id: str) -> CrossvalFoldPaths:
         """Return the paths of one fold; `fold_id` may be the `{fold}` pattern."""
         root = self.output_dir / f"fold-{fold_id}"
-        training = training_paths(root, FOLD_EXPERIMENT_NAME, FOLD_MODEL_ID)
+        training = training_paths(
+            root, FOLD_EXPERIMENT_NAME, FOLD_MODEL_ID, retain_evidence=False
+        )
         return CrossvalFoldPaths(
             root=root,
             config=root / "config.yaml",
@@ -345,9 +325,7 @@ class CrossvalPaths:
             training_fold_manifest=root / "fold_training_manifest.json",
             evaluation=evaluation_paths(
                 root / "outputs/evaluation",
-                self.split,
-                granular=self.granular,
-                research_outputs=self.research_outputs,
+                self.evaluation,
                 checkpoint=training.checkpoint,
             ),
             fold_manifest=root / "fold_manifest.json",
@@ -356,9 +334,12 @@ class CrossvalPaths:
 
 @dataclass(frozen=True)
 class PreprocessingPaths:
-    """The processed dataset, its QA and its DVC promotion."""
+    """The processed dataset, its QA and its DVC promotion.
 
-    dataset_name: str
+    The on-disk names `publication/` and `preprocessed_published.done` belong
+    to the run layout of earlier runs; they mean the promotion.
+    """
+
     root: Path
     effective_config: Path
     dataset: Path
@@ -375,6 +356,7 @@ class RunPlan:
     """The stages, the terminal artifact and the paths of one run.
 
     A path group that does not apply to the workflow kind is `None`.
+    `study_journal` is the journal of an `hpo` or `ablation` run.
     """
 
     kind: str
@@ -382,6 +364,7 @@ class RunPlan:
     terminal: Path
     run: RunPaths
     dependency_contracts: dict[str, Path]
+    study_journal: Path | None = None
     training: TrainingPaths | None = None
     evaluation: EvaluationPaths | None = None
     hpo: HpoPaths | None = None
@@ -390,126 +373,89 @@ class RunPlan:
     preprocessing: PreprocessingPaths | None = None
 
 
-def _campaign_declares_analysis(source_root: Path, campaign: str) -> bool:
-    document = yaml.safe_load((source_root / campaign).read_text(encoding="utf-8"))
-    return isinstance(document, dict) and document.get("analysis") is not None
+def _campaign(source_root: Path, campaign: object) -> dict[str, Any]:
+    path = source_root / str(campaign)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError(f"Campaign document must be a mapping: {path}")
+    return document
 
 
 def _hpo_paths(config: dict[str, Any], run_root: Path) -> HpoPaths:
-    options = config["optuna"]
-    study_name = str(options["study_name"])
+    study_name = str(config["optuna"]["study_name"])
     return HpoPaths(
-        study_name=study_name,
-        workers=int(options["workers"]),
         journal=run_root / "optuna" / f"{study_name}.journal",
         workers_complete=run_root / ".state/workers_complete.done",
         trials_root=run_root / "optuna/trials",
-        study_trials_root=run_root / "optuna/trials" / study_name,
         study_summary=run_root / "optuna/study_summary.json",
         best_config=run_root / "optuna/best_config.yaml",
         best_model=run_root / "outputs/best_model.pt",
         selection=run_root / "outputs/selection.json",
         promoted=run_root / ".state/promoted.done",
         checkpoints_cleaned=run_root / ".state/checkpoints_cleaned.done",
-        promotion_root=Path(str(config["promotion"]["root"])),
     )
 
 
 def _ablation_paths(
-    config: dict[str, Any], run_root: Path, source_root: Path
+    config: dict[str, Any], kind: str, run_root: Path, source_root: Path
 ) -> AblationPaths:
-    options = config["ablation"]
-    name = str(options["study_name"])
-    campaign = str(options["campaign"])
-    output_dir = run_root / "outputs/ablation_analysis"
-    study = AblationStudyPaths(
-        name=name,
-        campaign=campaign,
-        journal=run_root / "optuna" / f"{name}.journal",
-        workers_done=run_root / ".state/workers_complete.done",
-        output_dir=output_dir,
-        manifest=output_dir / "ablation_manifest.json",
-        required=ablation_required_outputs(
-            output_dir,
-            analysis=_campaign_declares_analysis(source_root, campaign),
-        ),
-        done=run_root / ".state/ablation.done",
-    )
-    return AblationPaths(
-        workers=int(options["workers"]), studies=(study,), suite_manifest=None
-    )
-
-
-def _ablation_suite_paths(
-    config: dict[str, Any], run_root: Path, source_root: Path
-) -> AblationPaths:
-    studies = []
-    for options in config["ablation_suite"]["studies"]:
+    suite = kind == "ablation_suite"
+    studies = config["ablation_suite"]["studies"] if suite else [config["ablation"]]
+    planned = []
+    for options in studies:
         name = str(options["study_name"])
-        campaign = str(options["campaign"])
-        document = yaml.safe_load((source_root / campaign).read_text(encoding="utf-8"))
-        if document.get("campaign_id") != name:
+        document = _campaign(source_root, options["campaign"])
+        if suite and document.get("campaign_id") != name:
             raise ValueError(f"Ablation suite study {name} must match its campaign_id")
-        output_dir = run_root / "outputs/ablation_analysis" / name
-        studies.append(
-            suite_study_paths(
+        planned.append(
+            ablation_study_paths(
                 run_root,
                 name,
-                campaign,
-                ablation_required_outputs(
-                    output_dir, analysis=document.get("analysis") is not None
-                ),
+                suite=suite,
+                analysis=document.get("analysis") is not None,
             )
         )
     return AblationPaths(
-        workers=ABLATION_SUITE_WORKERS,
-        studies=tuple(studies),
-        suite_manifest=run_root / "outputs/ablation_analysis/suite_manifest.json",
+        studies=tuple(planned),
+        suite_manifest=(
+            run_root / "outputs/ablation_analysis/suite_manifest.json"
+            if suite
+            else None
+        ),
     )
 
 
 def _crossval_paths(config: dict[str, Any], run_root: Path) -> CrossvalPaths:
     options = config["crossval"]
-    evaluation = config["evaluation"]
+    evaluation = _evaluation_options(config)
     campaign_id = safe_component(options["campaign_id"], field="crossval.campaign_id")
-    split = str(evaluation.get("split", "test"))
     output_dir = run_root / "outputs/crossval" / campaign_id
     return CrossvalPaths(
-        campaign_id=campaign_id,
         fold_ids=tuple(f"{fold:03d}" for fold in range(int(options["folds"]))),
         output_dir=output_dir,
-        fold_metrics=output_dir / f"{split}_fold_metrics.csv",
-        aggregate_metrics=output_dir / f"{split}_aggregate_metrics.csv",
+        fold_metrics=output_dir / f"{evaluation.split}_fold_metrics.csv",
+        aggregate_metrics=output_dir / f"{evaluation.split}_aggregate_metrics.csv",
         manifest=output_dir / "crossval_manifest.json",
         done=run_root / ".state/crossval.done",
-        split=split,
-        granular=bool(evaluation.get("granular", False)),
-        research_outputs=bool(evaluation.get("research_outputs", False)),
+        evaluation=evaluation,
     )
 
 
 def _preprocessing_paths(config: dict[str, Any], run_root: Path) -> PreprocessingPaths:
-    name = preprocessing_dataset_name(config)
+    dataset = f"{preprocessing_dataset_name(config)}{PROCESSED_DATASET_SUFFIX}"
     root = run_root / "outputs/preprocessing"
-    # The on-disk names `publication/` and `preprocessed_published.done` are
-    # part of the run layout of earlier runs; they mean the promotion.
     promotion_dir = root / "publication"
     return PreprocessingPaths(
-        dataset_name=name,
         root=root,
         effective_config=root / "effective_config.yaml",
-        dataset=root / f"{name}{PROCESSED_DATASET_SUFFIX}",
+        dataset=root / dataset,
         qa=root / "qa.json",
         done=root / ".preprocessed.done",
         promotion_dir=promotion_dir,
-        pointer=promotion_dir / f"{name}{PROCESSED_DATASET_SUFFIX}.dvc",
+        pointer=promotion_dir / f"{dataset}.dvc",
         receipt=promotion_dir / "receipt.json",
         promoted=run_root / ".state/preprocessed_published.done",
     )
-
-
-def _source_root(config: dict[str, Any], source_root: Path | None) -> Path:
-    return Path(config["run"]["source_root"]) if source_root is None else source_root
 
 
 def plan_run(
@@ -524,65 +470,74 @@ def plan_run(
     kind = workflow_kind(config)
     run = RunPaths.under(run_root)
     stages = ACTIVE_STAGES[kind]
-    groups: dict[str, Any] = {}
+    study_journal: Path | None = None
+    training: TrainingPaths | None = None
+    evaluation: EvaluationPaths | None = None
+    hpo: HpoPaths | None = None
+    ablation: AblationPaths | None = None
+    crossval: CrossvalPaths | None = None
+    preprocessing: PreprocessingPaths | None = None
+    evaluation_dir = run_root / "outputs/evaluation"
 
     if kind == "train":
-        training = config["training"]
-        groups["training"] = training_paths(
+        retention = config["provenance"]["training_evidence_retention"]
+        training = training_paths(
             run_root,
-            training["experiment_name"],
-            training["model_id"],
-            evidence_retention=str(
-                config.get("provenance", {}).get("training_evidence_retention", "run")
-            ),
+            config["training"]["experiment_name"],
+            config["training"]["model_id"],
+            retain_evidence=retention == "dvc",
         )
+        evidence = training.evidence_record or training.provenance
         if config["evaluation"]["enabled"]:
-            groups["evaluation"] = _configured_evaluation(
-                config,
-                run_root / "outputs/evaluation",
-                checkpoint=groups["training"].checkpoint,
-                prerequisites=(groups["training"].evidence_terminal,),
+            evaluation = evaluation_paths(
+                evaluation_dir,
+                _evaluation_options(config),
+                checkpoint=training.checkpoint,
+                prerequisites=(evidence,),
             )
-            terminal = groups["evaluation"].manifest
+            terminal = evaluation.manifest
         else:
             stages = tuple(stage for stage in stages if stage != "evaluation")
-            terminal = groups["training"].evidence_terminal
+            terminal = evidence
     elif kind == "evaluate":
         (pinned,) = run_inputs(config)
-        groups["evaluation"] = _configured_evaluation(
-            config,
-            run_root / "outputs/evaluation",
+        evaluation = evaluation_paths(
+            evaluation_dir,
+            _evaluation_options(config),
             checkpoint=run_root / pinned.relative,
         )
-        terminal = groups["evaluation"].manifest
+        terminal = evaluation.manifest
     elif kind == "hpo":
-        groups["hpo"] = _hpo_paths(config, run_root)
-        groups["evaluation"] = _configured_evaluation(
+        hpo = _hpo_paths(config, run_root)
+        study_journal = hpo.journal
+        evaluation = evaluation_paths(
+            evaluation_dir,
+            _evaluation_options(config),
+            checkpoint=hpo.best_model,
+            prerequisites=(hpo.selection,),
+        )
+        terminal = hpo.checkpoints_cleaned
+    elif kind in {"ablation", "ablation_suite"}:
+        ablation = _ablation_paths(
             config,
-            run_root / "outputs/evaluation",
-            checkpoint=groups["hpo"].best_model,
-            prerequisites=(groups["hpo"].selection,),
+            kind,
+            run_root,
+            Path(config["run"]["source_root"]) if source_root is None else source_root,
         )
-        terminal = groups["hpo"].checkpoints_cleaned
-    elif kind == "ablation":
-        groups["ablation"] = _ablation_paths(
-            config, run_root, _source_root(config, source_root)
-        )
-        terminal = groups["ablation"].study().manifest
-    elif kind == "ablation_suite":
-        groups["ablation"] = _ablation_suite_paths(
-            config, run_root, _source_root(config, source_root)
-        )
-        terminal = groups["ablation"].suite_manifest
+        if ablation.suite_manifest is None:
+            study_journal = ablation.study().journal
+            terminal = ablation.study().manifest
+        else:
+            terminal = ablation.suite_manifest
     elif kind == "crossval":
-        groups["crossval"] = _crossval_paths(config, run_root)
-        terminal = groups["crossval"].manifest
+        crossval = _crossval_paths(config, run_root)
+        terminal = crossval.manifest
     else:
-        groups["preprocessing"] = _preprocessing_paths(config, run_root)
+        preprocessing = _preprocessing_paths(config, run_root)
         terminal = (
-            groups["preprocessing"].receipt
+            preprocessing.receipt
             if config["preprocessing"]["promote"]
-            else groups["preprocessing"].done
+            else preprocessing.done
         )
 
     return RunPlan(
@@ -593,5 +548,11 @@ def plan_run(
         dependency_contracts={
             stage: run.dependencies / f"{stage}.json" for stage in stages
         },
-        **groups,
+        study_journal=study_journal,
+        training=training,
+        evaluation=evaluation,
+        hpo=hpo,
+        ablation=ablation,
+        crossval=crossval,
+        preprocessing=preprocessing,
     )

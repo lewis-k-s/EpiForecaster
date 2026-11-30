@@ -15,7 +15,7 @@ if PLAN.hpo is not None:
             str(RUN_ROOT / "logs/promote_best_model.log")
         params:
             command=STEPS.dvc_step(
-                "promote", mode="push", promotion_root=str(PLAN.hpo.promotion_root)
+                "promote", mode="push", promotion_root=str(config["promotion"]["root"])
             )
         shell:
             "{params.command} > {log:q} 2>&1"

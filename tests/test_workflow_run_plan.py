@@ -10,7 +10,7 @@ import pytest
 from scripts.workflow import dvc_workspace, run_config
 from scripts.workflow.run_plan import (
     RunPlan,
-    ablation_required_outputs,
+    ablation_study_paths,
     plan_run,
 )
 from tests.test_workflow_step_golden import (
@@ -63,6 +63,7 @@ def test_train_without_evaluation_ends_at_the_training_evidence(
     assert plan.evaluation is None
     assert plan.training is not None
     assert plan.terminal == plan.training.provenance
+    assert plan.training.evidence_record is None
     assert set(plan.dependency_contracts) == {"data", "training"}
 
 
@@ -76,6 +77,7 @@ def test_retained_training_evidence_is_the_terminal_without_evaluation(
 
     assert plan.training is not None
     assert plan.terminal == plan.training.evidence_record
+    assert plan.training.evidence_root == run / "evidence"
     assert plan.terminal.relative_to(run).parts[:2] == ("evidence", "training")
     assert plan.terminal.name == "retention.json"
 
@@ -99,7 +101,8 @@ def test_hpo_ends_after_checkpoint_cleanup(tmp_path: Path) -> None:
     assert plan.hpo is not None and plan.evaluation is not None
     assert plan.terminal == run / ".state/checkpoints_cleaned.done"
     assert plan.hpo.journal == run / "optuna" / f"{study}.journal"
-    assert plan.hpo.study_trials_root == run / "optuna/trials" / study
+    assert plan.hpo.trials_root == run / "optuna/trials"
+    assert plan.study_journal == plan.hpo.journal
     assert plan.evaluation.checkpoint == run / "outputs/best_model.pt"
     assert plan.evaluation.prerequisites == (run / "outputs/selection.json",)
 
@@ -122,9 +125,19 @@ def test_ablation_outputs_follow_the_campaign_analysis(
     assert plan.ablation is not None
     study = plan.ablation.study()
     output_dir = run / "outputs/ablation_analysis"
-    assert study.required == ablation_required_outputs(output_dir, analysis=analysis)
+    assert (
+        study.required
+        == ablation_study_paths(
+            run, study.name, suite=False, analysis=analysis
+        ).required
+    )
+    assert study.required[0].parent == output_dir
+    assert ("condition_scorecard.csv" in {path.name for path in study.required}) is (
+        analysis
+    )
     assert study.workers_done == run / ".state/workers_complete.done"
     assert plan.terminal == study.manifest == output_dir / "ablation_manifest.json"
+    assert plan.study_journal == study.journal
 
 
 def test_ablation_suite_ends_at_the_suite_manifest(tmp_path: Path) -> None:
@@ -212,6 +225,9 @@ def test_render_writes_the_flag_defaults(tmp_path: Path) -> None:
     assert hpo["evaluation"]["enabled"] is True
     assert preprocess["preprocessing"]["promote"] is True
     assert "enabled" not in ablation.get("evaluation", {})
+    assert hpo["evaluation"]["split"] == "test"
+    assert hpo["evaluation"]["research_outputs"] is False
+    assert hpo["provenance"]["training_evidence_retention"] == "run"
 
 
 def test_only_train_may_disable_evaluation(tmp_path: Path) -> None:

@@ -6,7 +6,7 @@ rule prepare_run:
         config=str(RUN.config),
         inventory=str(RUN.source_file_list),
         dispatch=str(RUN.dispatch_request),
-        published=str(RUN.published),
+        published=str(RUN.bundle_ready),
         dvc=DVC_POINTERS,
     output:
         PREPARE_OUTPUTS

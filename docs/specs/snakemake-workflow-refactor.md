@@ -364,16 +364,24 @@ and `run_support` read it. Replace `workflow.target` with flags.
   container in `/workspace/source` and gives `Path.cwd()`, as `load_campaign`
   already reads the campaign path relative to that directory.
 - `RunPlan` holds `kind`, `stages`, `terminal`, `run` (`RunPaths`),
-  `dependency_contracts` and the groups `training`, `evaluation`, `hpo`,
-  `ablation`, `crossval` and `preprocessing`. `CrossvalPaths.fold(id)` and
-  `suite_study_paths(run_root, name)` also give the Snakemake wildcard
-  patterns when the id or name is `{fold}` or `{study}`.
-  `evaluation_paths(directory, split, ...)` is the layout of one evaluation
-  directory; `evaluate_best` uses it too.
-- `derive_resources` writes the flag defaults: `evaluation.enabled: true` for
-  `train`, `evaluate`, `hpo` and `crossval`, and `preprocessing.promote: true`
-  for `preprocess`. It is the function that render and the golden tests call.
-  `plan_run` reads the flags without a fallback.
+  `dependency_contracts`, `study_journal` (an `hpo` or `ablation` run) and
+  the groups `training`, `evaluation`, `hpo`, `ablation`, `crossval` and
+  `preprocessing`. The groups hold paths only; the Snakefile reads worker
+  counts and the promotion root from the config. `CrossvalPaths.fold(id)` and
+  `ablation_study_paths(run_root, name, suite=True)` also give the Snakemake
+  wildcard patterns when the id or name is `{fold}` or `{study}`.
+  `evaluation_paths(directory, options)` is the layout of one evaluation
+  directory; `evaluate_best` uses it too. `TrainingPaths.evidence_record` is
+  `None` unless the run retains its training evidence in DVC.
+- `RunPaths.bundle_ready` names `.state/published.done`, the marker that the
+  bundle is installed. The file name does not change.
+- `derive_resources` writes every default that the plan reads:
+  `evaluation.enabled: true`, `split: test`, `granular: false` and
+  `research_outputs: false` for `train`, `evaluate`, `hpo` and `crossval`;
+  `preprocessing.promote: true` for `preprocess`; and
+  `provenance.training_evidence_retention: run` for every kind. It is the
+  function that render and the golden tests call. `plan_run` reads these
+  values without a fallback, so hand-written test configs state them.
 - With `evaluation.enabled: false`, `evaluation` is not an active stage, so the
   run has no evaluation dependency contract and no `evaluate_model` rule. The
   former target `train` left both in the Snakefile but out of the DAG, so the
@@ -389,10 +397,13 @@ and `run_support` read it. Replace `workflow.target` with flags.
 - `crossval_fold_command` is deleted: the fold rules call `gpu_step`
   directly. `StepBuilder.container_path` maps a host run path to
   `/workspace/run`.
-- The plan keeps the earlier `.get(..., "run")` read of
-  `provenance.training_evidence_retention` and of `evaluation.split`, because
-  many hand-written test configs omit them. Render already writes the
-  retention default.
+- Identity cutover: render now writes `evaluation.enabled` and the other
+  evaluation defaults into the config. This changes the config SHA-256 and the
+  evaluation section of the evaluation and cross-validation dependency
+  contracts, so an attempt or reuse identity from a run before the cutover
+  cannot match a new run. This is an accepted cutover.
+- The dispatch request schema is now 2, because `workflow_target` left the
+  record. `remote_run.sh` accepts only schema 2.
 - Follow-ups: rename `publication/receipt.json`,
   `.state/preprocessed_published.done`, the rule `publish_preprocessed` and
   the command `publish-preprocessed` to promotion terms; this changes the step

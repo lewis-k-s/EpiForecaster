@@ -7,8 +7,8 @@ import sys
 sys.path.insert(0, str(Path(config["run"]["source_root"])))
 
 from scripts.workflow.pinned_inputs import declared_inputs
-from scripts.workflow.run_config import validate_mn5_allocation
-from scripts.workflow.run_plan import plan_run, suite_study_paths
+from scripts.workflow.run_config import ABLATION_SUITE_WORKERS, validate_mn5_allocation
+from scripts.workflow.run_plan import ablation_study_paths, plan_run
 from workflow.common import (
     dependency_sources,
     read_source_inventory,

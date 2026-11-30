@@ -52,7 +52,8 @@ CPU_PREPROCESS_PARTITIONS = {
     "gpp": ("GPP", "MN5 single-node GPP", GPP_QOS, GPP_MAX_CPUS_PER_TASK),
     "main": ("Nord4", "Nord4 single-node main", NORD4_QOS, NORD4_MAX_CPUS_PER_TASK),
 }
-DISPATCH_REQUEST_SCHEMA_VERSION = 1
+# Schema 2 removed the workflow_target field.
+DISPATCH_REQUEST_SCHEMA_VERSION = 2
 RESEARCH_OUTPUT_FILES = (
     "research_fit_cases.parquet",
     "research_calibration.json",
@@ -334,12 +335,22 @@ def _validate_flags(workflow_config: dict[str, Any], kind: str) -> None:
             raise ValueError("preprocessing.promote must be Boolean")
 
 
-def _set_flag_defaults(document: dict[str, Any], kind: str) -> None:
-    """Write the default of each stage flag, so later readers need none."""
+def _set_render_defaults(document: dict[str, Any], kind: str) -> None:
+    """Write the defaults that the run plan reads, so later readers need none."""
     if kind in EVALUATED_KINDS:
-        document["evaluation"] = {"enabled": True, **document["evaluation"]}
+        document["evaluation"] = {
+            "enabled": True,
+            "split": "test",
+            "granular": False,
+            "research_outputs": False,
+            **document["evaluation"],
+        }
     if kind == "preprocess":
         document["preprocessing"] = {"promote": True, **document["preprocessing"]}
+    document["provenance"] = {
+        "training_evidence_retention": "run",
+        **document.get("provenance", {}),
+    }
 
 
 def validate_workflow_contract(workflow_config: dict[str, Any]) -> str:
@@ -544,9 +555,10 @@ def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
     and ``cpus_per_task``. The account, the node and task counts, the CPUs per
     task on ACC, the GPUs and the ablation ``timeout_s`` follow from these
     choices, the workflow kind and its worker count. Render writes them into
-    the config, so later readers never derive them again. The defaults of the
-    stage flags `evaluation.enabled` and `preprocessing.promote` are written
-    here too.
+    the config, so later readers never derive them again. The defaults that
+    the run plan reads (the stage flags `evaluation.enabled` and
+    `preprocessing.promote`, the evaluation split and outputs, and the
+    training-evidence retention) are written here too.
     """
     kind = validate_workflow_contract(template)
     resources = template.get("resources")
@@ -635,7 +647,7 @@ def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
                 f"{kind}.closeout_signal_seconds"
             )
         document[kind] = section
-    _set_flag_defaults(document, kind)
+    _set_render_defaults(document, kind)
     return document
 
 
@@ -897,8 +909,6 @@ def render_config(
             "cache": str(dvc_cache),
         }
     )
-    document.setdefault("provenance", {})
-    document["provenance"].setdefault("training_evidence_retention", "run")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(

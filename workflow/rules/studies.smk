@@ -2,21 +2,18 @@
 
 
 if WORKFLOW_KIND in {"hpo", "ablation"}:
-    STUDY_JOURNAL = (
-        PLAN.hpo.journal if PLAN.hpo is not None else PLAN.ablation.study().journal
-    )
-
     # Only initialization owns the journal as an output. Worker jobs mutate
     # this durable input and own a disposable completion receipt instead.
     rule initialize_study:
         output:
-            str(STUDY_JOURNAL)
+            str(PLAN.study_journal)
         shell:
             "touch {output:q}"
 
 
 if WORKFLOW_KIND == "hpo":
     HPO = PLAN.hpo
+    HPO_WORKERS = int(config["optuna"]["workers"])
 
     rule launch_optuna_workers:
         input:
@@ -26,14 +23,14 @@ if WORKFLOW_KIND == "hpo":
         output:
             complete=str(HPO.workers_complete),
         threads:
-            HPO.workers * CPUS_PER_TASK
+            HPO_WORKERS * CPUS_PER_TASK
         resources:
-            gpu=HPO.workers
+            gpu=HPO_WORKERS
         log:
             str(RUN_ROOT / "logs/optuna-workers.log")
         params:
             command=STEPS.worker_launch(
-                hpo_worker_arguments(config), workers=HPO.workers, worker_group="hpo"
+                hpo_worker_arguments(config), workers=HPO_WORKERS, worker_group="hpo"
             )
         shell:
             "{params.command} > {log:q} 2>&1 && touch {output.complete:q}"
@@ -61,6 +58,7 @@ if WORKFLOW_KIND == "hpo":
 
 elif WORKFLOW_KIND == "ablation":
     ABLATION = PLAN.ablation.study()
+    ABLATION_WORKERS = int(config["ablation"]["workers"])
 
     rule launch_ablation_workers:
         input:
@@ -70,15 +68,15 @@ elif WORKFLOW_KIND == "ablation":
         output:
             complete=str(ABLATION.workers_done),
         threads:
-            PLAN.ablation.workers * CPUS_PER_TASK
+            ABLATION_WORKERS * CPUS_PER_TASK
         resources:
-            gpu=PLAN.ablation.workers
+            gpu=ABLATION_WORKERS
         log:
             str(RUN_ROOT / "logs/ablation-workers.log")
         params:
             command=STEPS.worker_launch(
                 ablation_worker_arguments(config),
-                workers=PLAN.ablation.workers,
+                workers=ABLATION_WORKERS,
                 worker_group="ablation",
             )
         shell:
@@ -116,7 +114,7 @@ elif WORKFLOW_KIND == "ablation_suite":
     SUITE = PLAN.ablation
     SUITE_NAMES = [study.name for study in SUITE.studies]
     # The wildcard patterns of one suite study.
-    SUITE_STUDY = suite_study_paths(RUN_ROOT, "{study}")
+    SUITE_STUDY = ablation_study_paths(RUN_ROOT, "{study}", suite=True)
 
     def suite_previous_manifest(name):
         index = SUITE_NAMES.index(name)
@@ -153,15 +151,15 @@ elif WORKFLOW_KIND == "ablation_suite":
         wildcard_constraints:
             study="|".join(SUITE_NAMES)
         threads:
-            SUITE.workers * CPUS_PER_TASK
+            ABLATION_SUITE_WORKERS * CPUS_PER_TASK
         resources:
-            gpu=SUITE.workers
+            gpu=ABLATION_SUITE_WORKERS
         log:
             str(RUN_ROOT / "logs/ablation-suite-{study}-workers.log")
         params:
             command=lambda wildcards: STEPS.worker_launch(
                 suite_worker_arguments(wildcards.study),
-                workers=SUITE.workers,
+                workers=ABLATION_SUITE_WORKERS,
                 worker_group=f"ablation_{wildcards.study}",
             )
         shell:

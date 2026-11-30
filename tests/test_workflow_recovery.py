@@ -27,7 +27,10 @@ def _training_paths(config: dict, run_root: Path) -> tuple[Path, Path]:
     """Return the checkpoint and the model root of a train config."""
     training = config["training"]
     paths = run_plan.training_paths(
-        run_root, training["experiment_name"], training["model_id"]
+        run_root,
+        training["experiment_name"],
+        training["model_id"],
+        retain_evidence=False,
     )
     return paths.checkpoint, paths.model_root
 
@@ -101,18 +104,18 @@ STUDY = SimpleNamespace(
     journal=RUN_ROOT / "study.journal",
     workers_complete=RUN_ROOT / "complete.done",
     workers_done=RUN_ROOT / "complete.done",
-    workers=1,
 )
 class _Ablation:
-    workers = 1
     def study(self, name=None): return STUDY
 PLAN = SimpleNamespace(
-    hpo=STUDY if WORKFLOW_KIND == "hpo" else None, ablation=_Ablation()
+    hpo=STUDY if WORKFLOW_KIND == "hpo" else None,
+    ablation=_Ablation(),
+    study_journal=STUDY.journal,
 )
 RUN = SimpleNamespace(data_manifest=RUN_ROOT / "data.json")
 DEPENDENCY_CONTRACTS = {{{kind!r}: RUN_ROOT / "dependencies.json"}}
 CPUS_PER_TASK = 20
-config = {{}}
+config = {{"optuna": {{"workers": 1}}, "ablation": {{"workers": 1}}}}
 def hpo_worker_arguments(config): return []
 def ablation_worker_arguments(config): return []
 class _Steps:
@@ -192,7 +195,8 @@ def test_crossval_retries_only_incomplete_attempt_and_reuses_completed_fold(
             "base_config": "train.yaml",
             "split_manifest": "split.json",
         },
-        "evaluation": {"split": "test", "granular": False},
+        "evaluation": {"split": "test", "granular": False, "research_outputs": False},
+        "provenance": {"training_evidence_retention": "run"},
     }
     config_path = run / "config.yaml"
     config_path.write_text(yaml.safe_dump(config))
@@ -558,23 +562,20 @@ import shlex
 import sys
 from types import SimpleNamespace
 sys.path.insert(0, {str(REPO_ROOT)!r})
-from scripts.workflow.run_plan import CrossvalPaths
+from scripts.workflow.run_plan import CrossvalPaths, EvaluationOptions
 RUN_ROOT = Path({str(tmp_path)!r})
 WORKFLOW_KIND = "crossval"
 RUN = SimpleNamespace(data_manifest=RUN_ROOT / "data.json")
 DEPENDENCY_CONTRACTS = {{stage: RUN_ROOT / "dependencies.json" for stage in ("crossval", "evaluation")}}
 PLAN = SimpleNamespace(
     crossval=CrossvalPaths(
-        campaign_id="test",
         fold_ids=("000", "001"),
         output_dir=RUN_ROOT,
         fold_metrics=RUN_ROOT / "fold_metrics.csv",
         aggregate_metrics=RUN_ROOT / "aggregate_metrics.csv",
         manifest=RUN_ROOT / "crossval_manifest.json",
         done=RUN_ROOT / "crossval.done",
-        split="test",
-        granular=False,
-        research_outputs=False,
+        evaluation=EvaluationOptions("test", False, False),
     )
 )
 CPUS_PER_TASK = 20
