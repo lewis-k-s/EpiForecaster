@@ -435,8 +435,9 @@ uv run python -m dataviz.split_mobility_cut \
 `real_with_id_v2` selects target regions by a static population floor
 (`valid_target_min_population: 3000`, 280 municipalities) instead of case
 density, so target membership does not depend on outcomes. Its manifest,
-`configs/crossval/representative_10fold_pop3000.json`, is built by
-`scripts/analysis/extend_crossval_manifest.py`: the 161 former targets keep
+`configs/crossval/representative_10fold_pop3000.json`, was built once by
+`scripts/analysis/extend_crossval_manifest.py` (removed; see commit 382508a):
+the 161 former targets keep
 their representative folds, and each added region joins the fold of the
 former targets that share its wastewater plant (comarca mates second), with
 balanced fold sizes. `diagnostics.extension.cross_fold_pairs` counts the twin
