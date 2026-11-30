@@ -400,8 +400,9 @@ uv run python -m dataviz.mobility_processing_qc \
 
 Production cross-validation uses the persisted, exactly-once 10-fold membership
 in `configs/crossval/representative_10fold_pop3000.json` (280 targets of
-`real_with_id_v2`, see below), which extends the 161-target
-`configs/crossval/representative_10fold_mobility_refined.json`. The manifest
+`real_with_id_v2`, see below), which extends the earlier 161-target manifest
+(`representative_10fold_mobility_refined.json`, removed; see commit 382508a).
+The manifest
 fixes fold identity independently of `training.seed`; `training.split_seed`
 only controls generated non-manifest splits. Manifest loading rejects version,
 fold-count, run-ID, dataset-region-hash, duplicate, missing, unknown, and
