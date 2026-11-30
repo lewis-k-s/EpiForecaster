@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import dataviz.granular_comparison as granular_comparison_module
+from data.epi_dataset import WindowCoordinates
 import evaluation.eval_loop as eval_loop_module
 from dataviz.granular_comparison import compare_granular_csvs
 from evaluation.eval_loop import eval_checkpoint, evaluate_loader
@@ -22,13 +23,15 @@ from tests.eval_test_helpers import make_granular_row, write_granular_fixture
 
 class _DummyDataset:
     def __init__(self) -> None:
-        self._temporal_coords = list(pd.date_range("2024-01-01", periods=8, freq="D"))
+        self.window_coordinates = WindowCoordinates(
+            dates=list(pd.date_range("2024-01-01", periods=8, freq="D")),
+            region_ids=["08001", "08002"],
+            region_labels=["Region A", "08002"],
+            region_name_source=Path("/tmp/regions.geojson"),
+            run_id="real",
+        )
         self.aligned_data_path = Path("/tmp/dummy-dataset.zarr")
-        self._region_ids = ["08001", "08002"]
-        self._region_labels = ["Region A", "08002"]
-        self._region_name_source = Path("/tmp/regions.geojson")
         self.run_id = "real"
-        self._run_id_value = "real"
         self.node_static_covariates = {"Pop": torch.tensor([1000.0, 10000.0])}
 
     def __len__(self) -> int:

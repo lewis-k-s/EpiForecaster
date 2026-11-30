@@ -124,6 +124,22 @@ class SharedSparseTopology:
     num_timesteps: int
 
 
+@dataclass(frozen=True)
+class WindowCoordinates:
+    """The labels that place the windows of an ``EpiDataset`` in time and space.
+
+    ``dates`` holds the date of every time index. ``region_ids`` and
+    ``region_labels`` hold the ID and the display name of every region index.
+    ``run_id`` identifies the scenario. Do not change the lists.
+    """
+
+    dates: list[Any]
+    region_ids: list[str]
+    region_labels: list[str]
+    region_name_source: Path | None
+    run_id: int | str | None
+
+
 class EpiDatasetItem(TypedDict):
     node_label: str
     region_id: str
@@ -740,6 +756,21 @@ class EpiDataset(Dataset):
         timings["feature_tables_s"] = time.perf_counter() - tick
         self.heavy_build_timings = timings
         self._heavy_ready = True
+
+    @property
+    def window_coordinates(self) -> WindowCoordinates:
+        """The dates, regions and scenario that label the windows."""
+        return WindowCoordinates(
+            dates=self._temporal_coords,
+            region_ids=self._region_ids,
+            region_labels=self._region_labels,
+            region_name_source=self._region_name_source,
+            run_id=self._run_id_value,
+        )
+
+    def window_index(self, target_node: int, window_start: int) -> int | None:
+        """The sample index of a target region's window, or None if not valid."""
+        return self._index_lookup.get((target_node, window_start))
 
     @property
     def heavy_state_ready(self) -> bool:

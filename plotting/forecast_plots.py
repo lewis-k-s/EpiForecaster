@@ -9,7 +9,6 @@ import torch
 from torch.utils.data import DataLoader
 
 from data.epi_dataset import EpiDataset
-from data.preprocess.config import TEMPORAL_COORD
 from evaluation.distribution_scores import clipped_interval
 from evaluation.metrics import interval_level_name, standard_interval_half_width
 from utils.device import prepare_batch_for_device
@@ -464,7 +463,7 @@ def collect_forecast_samples_for_target_nodes(
         else:
             raise ValueError(f"Unknown window spec: {window}")
 
-        idx = dataset._index_lookup.get((target_node, start_idx))
+        idx = dataset.window_index(target_node, start_idx)
         if idx is not None:
             indices.append(idx)
             start_indices.append(start_idx)
@@ -673,47 +672,11 @@ def collect_forecast_samples_for_target_nodes(
             model.train()
 
 
-def _format_start_time(dataset: Any, start_idx: int) -> str:
-    temporal_coords = getattr(dataset, "_temporal_coords", None)
-    if temporal_coords is not None and 0 <= start_idx < len(temporal_coords):
-        return str(temporal_coords[start_idx]).split("T")[0]
-    try:
-        time_val = dataset.dataset[TEMPORAL_COORD].values[start_idx]
-        return str(time_val).split("T")[0]
-    except Exception:
-        return f"t={start_idx}"
-
-
-def _resolve_dataset_index_for_window_start(
-    dataset: Any,
-    *,
-    target_node: int,
-    window_start: int,
-) -> int | None:
-    index_lookup = getattr(dataset, "_index_lookup", None)
-    if index_lookup is not None:
-        dataset_idx = index_lookup.get((target_node, window_start))
-        if dataset_idx is not None:
-            return int(dataset_idx)
-
-    window_starts = getattr(dataset, "window_starts", None)
-    if window_starts is None:
-        return None
-
-    try:
-        window_idx = list(window_starts).index(window_start)
-    except ValueError:
-        return None
-
-    try:
-        return int(
-            dataset.index_for_target_node_window(
-                target_node=target_node,
-                window_idx=window_idx,
-            )
-        )
-    except Exception:
-        return None
+def _format_start_time(dataset: EpiDataset, start_idx: int) -> str:
+    dates = dataset.window_coordinates.dates
+    if 0 <= start_idx < len(dates):
+        return str(dates[start_idx]).split("T")[0]
+    return f"t={start_idx}"
 
 
 def collect_forecast_samples_for_window_specs(
@@ -766,11 +729,7 @@ def collect_forecast_samples_for_window_specs(
     ordered_specs: list[WindowSelectionSpec] = []
 
     for spec in window_specs:
-        dataset_idx = _resolve_dataset_index_for_window_start(
-            dataset,
-            target_node=int(spec.node_id),
-            window_start=int(spec.window_start),
-        )
+        dataset_idx = dataset.window_index(int(spec.node_id), int(spec.window_start))
         if dataset_idx is None:
             continue
         indices.append(int(dataset_idx))

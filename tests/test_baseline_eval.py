@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 import torch
 
+from data.epi_dataset import WindowCoordinates
 from evaluation.baseline_eval import (
     _compute_metrics_from_granular_rows,
     _compute_valid_node_mask_for_target,
@@ -119,6 +120,13 @@ class _DummyDataset:
         self.time_range = (0, T)
         self.mobility_lags: list[int] = []
         self._temporal_coords = list(range(T))
+        self.window_coordinates = WindowCoordinates(
+            dates=self._temporal_coords,
+            region_ids=[],
+            region_labels=[],
+            region_name_source=None,
+            run_id=None,
+        )
         self.target_nodes = list(range(N))
         self.temporal_covariates = torch.arange(T * 3, dtype=torch.float32).reshape(
             T, 3

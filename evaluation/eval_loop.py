@@ -411,10 +411,11 @@ def evaluate_loader(
 
     num_batches = len(loader)
     effective_log_every = max(1, log_every)
-    dataset = getattr(loader, "dataset", None)
-    temporal_coords = getattr(dataset, "_temporal_coords", None)
-    region_ids = getattr(dataset, "_region_ids", None)
-    region_labels = getattr(dataset, "_region_labels", None)
+    dataset = cast(EpiDataset, loader.dataset)
+    coordinates = dataset.window_coordinates
+    temporal_coords = coordinates.dates
+    region_ids = coordinates.region_ids
+    region_labels = coordinates.region_labels
     members = region_set_members(region_sets, region_ids, device) if region_sets else {}
     resolved_granular_format = (
         infer_granular_eval_format(granular_output_path, granular_eval_format)
@@ -672,9 +673,7 @@ def evaluate_loader(
         )
         per_head_metadata = {
             "dataset_path": getattr(dataset, "aligned_data_path", None),
-            "run_id": getattr(dataset, "_run_id_value", None)
-            if dataset is not None
-            else None,
+            "run_id": coordinates.run_id,
             "split": split_name.lower(),
         }
         if granular_metadata is not None:
@@ -693,7 +692,7 @@ def evaluate_loader(
             "granular_eval_path": granular_output_path,
             "granular_eval_format": resolved_granular_format,
             "observed_only": True,
-            "region_name_source": getattr(dataset, "_region_name_source", None),
+            "region_name_source": coordinates.region_name_source,
             "run_id": getattr(dataset, "run_id", None),
             "schema_version": GRANULAR_SCHEMA_VERSION,
             "split": split_name.lower(),

@@ -1485,7 +1485,8 @@ def run_same_slice_baseline_evaluation(
         input_window_length=config.model.input_window_length,
         forecast_horizon=config.model.forecast_horizon,
     )
-    temporal_coords = list(getattr(dataset, "_temporal_coords", []))
+    coordinates = dataset.window_coordinates
+    temporal_coords = list(coordinates.dates)
     dataset_temporal_covariates = _torch_to_numpy_2d(
         getattr(
             dataset,
@@ -1493,8 +1494,8 @@ def run_same_slice_baseline_evaluation(
             torch.zeros((len(temporal_coords), 0), dtype=torch.float32),
         )
     )
-    region_ids = list(getattr(dataset, "_region_ids", []) or [])
-    region_labels = list(getattr(dataset, "_region_labels", []) or [])
+    region_ids = list(coordinates.region_ids)
+    region_labels = list(coordinates.region_labels)
     target_views = _prepare_target_views(
         dataset=dataset,
         split_start=split_start,

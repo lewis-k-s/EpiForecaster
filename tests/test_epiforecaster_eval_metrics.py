@@ -6,6 +6,7 @@ import pytest
 import torch
 from types import SimpleNamespace
 
+from data.epi_dataset import WindowCoordinates
 from evaluation.losses import JointInferenceLoss
 from evaluation.metrics import TorchDistributionMetricAccumulator
 from evaluation.eval_loop import evaluate_loader
@@ -14,7 +15,15 @@ from evaluation.eval_loop import evaluate_loader
 class _DummyLoader:
     def __init__(self, batches: list):
         self._batches = batches
-        self.dataset = None
+        self.dataset = SimpleNamespace(
+            window_coordinates=WindowCoordinates(
+                dates=[],
+                region_ids=[],
+                region_labels=[],
+                region_name_source=None,
+                run_id=None,
+            )
+        )
 
     def __iter__(self):
         return iter(self._batches)
