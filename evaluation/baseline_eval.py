@@ -25,7 +25,7 @@ from evaluation.baseline_models import (
     predict_with_var_fallback,
     predict_with_varmax_fallback,
 )
-from evaluation.losses import get_loss_from_config
+from evaluation.losses import build_criterion, get_loss_from_config
 from evaluation.loaders import build_loader_from_config
 from evaluation.granular_export import (
     GRANULAR_FIELDNAMES,
@@ -1478,13 +1478,7 @@ def run_same_slice_baseline_evaluation(
         total_batches if total_batches is not None else "unknown",
         int(config.model.forecast_horizon),
     )
-    criterion = get_loss_from_config(
-        config.training.loss,
-        data_config=config.data,
-        observation_heads_config=config.model.observation_heads,
-        input_window_length=config.model.input_window_length,
-        forecast_horizon=config.model.forecast_horizon,
-    )
+    criterion = build_criterion(config)
     coordinates = dataset.window_coordinates
     temporal_coords = list(coordinates.dates)
     dataset_temporal_covariates = _torch_to_numpy_2d(

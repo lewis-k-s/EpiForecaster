@@ -7,6 +7,7 @@ over a DataLoader, matching the trainer's evaluation behavior.
 from __future__ import annotations
 
 import csv as csv_lib
+import hashlib
 import logging
 import math
 from collections.abc import Mapping, Sequence
@@ -30,7 +31,7 @@ from evaluation.granular_export import (
 from evaluation.loaders import build_loader_from_config
 from evaluation.latent_diagnostics import build_latent_diagnostic_protocols
 from evaluation.latent_information import TorchLatentInformationAccumulator
-from evaluation.losses import JointInferenceLoss, get_loss_from_config
+from evaluation.losses import JointInferenceLoss, build_criterion
 from evaluation.pathway_metrics import (
     TorchLatentCoherenceAccumulator,
     TorchLatentPlausibilityAccumulator,
@@ -45,7 +46,7 @@ from evaluation.target_scoring import (
 )
 from evaluation.selection_scores import compute_validation_selection_score
 from models.checkpoint_restore import load_model_from_checkpoint
-from models.configs import EpiForecasterConfig
+from models.configs import EpiForecasterConfig, TrainingParams
 from models.epiforecaster import EpiForecaster
 from models.observation_heads import DelayKernel, SheddingConvolution
 from utils.device import (
@@ -350,7 +351,8 @@ def evaluate_loader(
         per_head_node_metrics_csv_path: Optional path to save per-head node metrics CSV
         granular_output_path: Optional path to save granular per-example error rows
         granular_eval_format: Optional output format override ("parquet" or "csv")
-        granular_metadata: Optional metadata to write alongside granular output
+        granular_metadata: Run and config metadata for the granular and per-head
+            sidecars; ``evaluate_split`` builds it from the config
         relevant_source_mapping: Exact target-to-mechanistic-source mapping used
             for quantitative observation-latent coherence metrics and persisted
             qualitative plot overlays. This does not alter pathway attribution.
@@ -696,20 +698,6 @@ def evaluate_loader(
             "run_id": getattr(dataset, "run_id", None),
             "schema_version": GRANULAR_SCHEMA_VERSION,
             "split": split_name.lower(),
-            "training_seed": getattr(getattr(dataset, "config", None), "training", None)
-            and getattr(dataset.config.training, "seed", None),
-            "node_split_strategy": getattr(
-                getattr(dataset, "config", None), "training", None
-            )
-            and getattr(dataset.config.training, "node_split_strategy", None),
-            "node_split_population_bins": getattr(
-                getattr(dataset, "config", None), "training", None
-            )
-            and getattr(dataset.config.training, "node_split_population_bins", None),
-            "val_split": getattr(getattr(dataset, "config", None), "training", None)
-            and getattr(dataset.config.training, "val_split", None),
-            "test_split": getattr(getattr(dataset, "config", None), "training", None)
-            and getattr(dataset.config.training, "test_split", None),
         }
         if granular_metadata is not None:
             metadata.update(granular_metadata)
@@ -756,6 +744,134 @@ def evaluate_loader(
     return mean_loss, metrics, node_mae_by_target
 
 
+def _fold_metadata(training: TrainingParams) -> dict[str, Any]:
+    """The fold and fold manifest of a cross-validation training.
+
+    Empty when the training has no folds. The rule follows
+    ``data.dataset_factory``: time splits and stratified node splits have no
+    folds, and research splits use folds only with ``crossval_enabled``.
+    """
+    has_folds = (
+        training.split_strategy != "time"
+        and training.node_split_strategy != "stratified"
+        and (
+            training.crossval_enabled
+            or (
+                training.split_strategy != "research"
+                and training.node_split_strategy == "crossval"
+            )
+        )
+    )
+    if not has_folds:
+        return {}
+    manifest = training.crossval_manifest_path
+    return {
+        "crossval_fold_index": training.crossval_fold_index,
+        "crossval_num_folds": training.crossval_num_folds,
+        "crossval_holdout_role": training.crossval_holdout_role,
+        "crossval_region_set": training.crossval_region_set,
+        "crossval_manifest_path": manifest,
+        "crossval_manifest_sha256": (
+            hashlib.sha256(Path(manifest).read_bytes()).hexdigest()
+            if manifest
+            else None
+        ),
+    }
+
+
+def evaluate_split(
+    config: EpiForecasterConfig,
+    model: torch.nn.Module,
+    loader: DataLoader,
+    *,
+    split: str,
+    criterion: JointInferenceLoss,
+    region_embeddings: torch.Tensor | None,
+    checkpoint: Path | None = None,
+    run_dir: Path | None = None,
+    granular_output_path: Path | None = None,
+    node_metrics_csv_path: Path | None = None,
+    per_head_node_metrics_csv_path: Path | None = None,
+    node_metrics_target: str = "hospitalizations",
+    latent_information: bool = False,
+    max_batches: int | None = None,
+    overrides: Sequence[str] = (),
+    log_every: int = 10,
+) -> tuple[float, dict[str, Any], dict[str, dict[int, float]]]:
+    """Evaluate one role of a model's config; the one owner of its outputs.
+
+    The config gives the latent sources, the region sets (test role with a
+    fold manifest) and the granular metadata, with the fold and the fold
+    manifest of a cross-validation training. Granular rows go to
+    ``granular_output_path``, with the format of its suffix. Without it they
+    go to the configured file in ``run_dir`` when ``output.write_granular_eval``
+    is set, with the configured format. ``run_dir`` is the directory of the
+    training that wrote ``checkpoint``. Returns the ``evaluate_loader`` tuple.
+    """
+    split = split.lower()
+    training = config.training
+    granular_format = None
+    if (
+        granular_output_path is None
+        and run_dir is not None
+        and config.output.write_granular_eval
+    ):
+        granular_output_path = run_dir / config.output.resolve_granular_eval_filename(
+            split=split
+        )
+        granular_format = config.output.granular_eval_format
+    manifest = training.crossval_manifest_path
+    return evaluate_loader(
+        model=model,
+        loader=loader,
+        criterion=criterion,
+        horizon=int(config.model.forecast_horizon),
+        device=next(model.parameters()).device,
+        region_embeddings=region_embeddings,
+        split_name=split.capitalize(),
+        max_batches=max_batches,
+        node_metrics_csv_path=node_metrics_csv_path,
+        per_head_node_metrics_csv_path=per_head_node_metrics_csv_path,
+        granular_output_path=granular_output_path,
+        granular_eval_format=granular_format,
+        relevant_source_mapping=(
+            config.model.observation_heads.relevant_source_mapping()
+        ),
+        node_metrics_target=node_metrics_target,
+        log_every=log_every,
+        latent_information=latent_information,
+        region_sets=(
+            load_manifest_region_sets(Path(manifest))
+            if split == "test" and manifest
+            else None
+        ),
+        granular_metadata={
+            "batch_size": loader.batch_size,
+            "checkpoint_path": checkpoint,
+            "config_path": None if run_dir is None else run_dir / "config.yaml",
+            "forecast_horizon": int(config.model.forecast_horizon),
+            "input_window_length": int(config.model.input_window_length),
+            "max_batches": max_batches,
+            "model_experiment_name": config.output.experiment_name,
+            "node_split_population_bins": int(training.node_split_population_bins),
+            "node_split_strategy": training.node_split_strategy,
+            "node_metrics_target": node_metrics_target,
+            "overrides": list(overrides),
+            "run_dir": run_dir,
+            "split": split,
+            "test_split": float(training.test_split),
+            "training_seed": training.seed,
+            "val_split": float(training.val_split),
+            "window_stride": int(config.data.window_stride),
+            "eval_log_every": int(log_every),
+            "eval_num_workers": int(loader.num_workers),
+            "eval_prefetch_factor": loader.prefetch_factor,
+            "eval_pin_memory": bool(loader.pin_memory),
+            **_fold_metadata(training),
+        },
+    )
+
+
 def _ensure_wandb_run(
     *,
     config: EpiForecasterConfig | None,
@@ -797,7 +913,6 @@ def eval_checkpoint(
     node_metrics_csv_path: Path | None = None,
     per_head_node_metrics_csv_path: Path | None = None,
     granular_output_path: Path | None = None,
-    granular_eval_format: str | None = None,
     batch_size: int | None = None,
     num_workers: int | None = None,
     pin_memory: bool | None = None,
@@ -816,8 +931,8 @@ def eval_checkpoint(
         overrides: Optional list of dotted-key config overrides (e.g., ["training.val_workers=4"])
         node_metrics_csv_path: Optional path to save node-level metrics CSV
         per_head_node_metrics_csv_path: Optional path to save per-head node metrics CSV
-        granular_output_path: Optional path to save granular per-example error rows
-        granular_eval_format: Optional output format override ("parquet" or "csv")
+        granular_output_path: Optional path to save granular per-example error
+            rows; its suffix sets the format
         batch_size: Optional batch size override
         num_workers: Optional DataLoader worker override
         pin_memory: Optional pin-memory override
@@ -829,8 +944,6 @@ def eval_checkpoint(
         Dict with: checkpoint, config, model, loader, node_mae_dict,
                    eval_loss, eval_metrics
     """
-    explicit_granular_output_path = granular_output_path is not None
-
     # Extract training.device from overrides if present
     resolved_device = device
     if overrides:
@@ -886,74 +999,25 @@ def eval_checkpoint(
         next(model.parameters()).device,
     )
 
-    resolved_granular_format = granular_eval_format
-    if granular_output_path is None and config.output.write_granular_eval:
-        granular_output_path = (
-            checkpoint_path.parent.parent
-            / config.output.resolve_granular_eval_filename(split=split)
-        )
-    if resolved_granular_format is None and not explicit_granular_output_path:
-        resolved_granular_format = getattr(config.output, "granular_eval_format", None)
-
-    criterion = get_loss_from_config(
-        config.training.loss,
-        latent_scales=latent_scales_from_checkpoint(checkpoint),
-        data_config=config.data,
-        observation_heads_config=config.model.observation_heads,
-        input_window_length=config.model.input_window_length,
-        forecast_horizon=config.model.forecast_horizon,
-    )
     try:
-        eval_loss, eval_metrics, node_mae_dict = evaluate_loader(
-            model=model,
-            loader=loader,
-            criterion=criterion,
-            horizon=int(config.model.forecast_horizon),
-            device=next(model.parameters()).device,
+        eval_loss, eval_metrics, node_mae_dict = evaluate_split(
+            config,
+            model,
+            loader,
+            split=split,
+            criterion=build_criterion(
+                config, latent_scales_from_checkpoint(checkpoint)
+            ),
             region_embeddings=region_embeddings,
-            split_name=split.capitalize(),
+            checkpoint=checkpoint_path,
+            run_dir=checkpoint_path.parent.parent,
+            granular_output_path=granular_output_path,
             node_metrics_csv_path=node_metrics_csv_path,
             per_head_node_metrics_csv_path=per_head_node_metrics_csv_path,
-            granular_output_path=granular_output_path,
-            granular_eval_format=resolved_granular_format,
             node_metrics_target=node_metrics_target,
-            log_every=log_every,
             latent_information=True,
-            region_sets=(
-                load_manifest_region_sets(Path(config.training.crossval_manifest_path))
-                if split == "test" and config.training.crossval_manifest_path
-                else None
-            ),
-            granular_metadata={
-                "batch_size": batch_size
-                if batch_size is not None
-                else loader.batch_size,
-                "checkpoint_path": checkpoint_path,
-                "config_path": checkpoint_path.parent.parent / "config.yaml",
-                "forecast_horizon": int(config.model.forecast_horizon),
-                "input_window_length": int(config.model.input_window_length),
-                "max_batches": None,
-                "model_experiment_name": config.output.experiment_name,
-                "node_split_population_bins": int(
-                    config.training.node_split_population_bins
-                ),
-                "node_split_strategy": config.training.node_split_strategy,
-                "node_metrics_target": node_metrics_target,
-                "overrides": list(overrides) if overrides else [],
-                "run_dir": checkpoint_path.parent.parent,
-                "split": split.lower(),
-                "test_split": float(config.training.test_split),
-                "training_seed": config.training.seed,
-                "val_split": float(config.training.val_split),
-                "window_stride": int(config.data.window_stride),
-                "eval_log_every": int(log_every),
-                "eval_num_workers": int(loader.num_workers),
-                "eval_prefetch_factor": loader.prefetch_factor,
-                "eval_pin_memory": bool(loader.pin_memory),
-            },
-            relevant_source_mapping=(
-                config.model.observation_heads.relevant_source_mapping()
-            ),
+            overrides=overrides or [],
+            log_every=log_every,
         )
     except Exception:
         logger.exception("[eval] Metrics evaluation failed")

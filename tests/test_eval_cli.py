@@ -133,7 +133,6 @@ def test_eval_cli_granular_flag_enables_auto_granular_output(
         output_dir / "test_node_metrics_per_head.csv"
     )
     assert eval_kwargs["granular_output_path"] == output_dir / "test_granular.parquet"
-    assert eval_kwargs["granular_eval_format"] is None
     assert "output.write_granular_eval=true" in eval_kwargs["overrides"]
 
 
