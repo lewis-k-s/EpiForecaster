@@ -22,15 +22,37 @@ separate GPP coordinator allocation.
 
 ## Allocation contract
 
-Every immutable workflow config requests:
+A template states only the allocation choices:
+
+```yaml
+resources:
+  allocation:
+    qos: acc_bscls
+    runtime: 420            # minutes
+    mps_clients_per_gpu: 1  # optional, default 1
+```
+
+Render derives the other fields and writes the full allocation into the
+rendered `config.yaml`. Snakemake, the dispatch request and `run_support` read
+these values and do not derive them again. For ACC, the default partition,
+render writes:
 
 ```text
+account=bsc08
 partition=acc
 nodes=1
-cpus_per_task=20
 tasks=N
-gres=gpu:N
+cpus_per_task=20*G/N
+gres=gpu:G              # G = N / mps_clients_per_gpu
 ```
+
+Render also writes `ablation.timeout_s` and `ablation_suite.timeout_s` as
+`runtime * 60 - closeout_signal_seconds`. A template that sets a derived field
+(`account`, `nodes`, `tasks`, `gres`, `cpus_per_task` on ACC, or an ablation
+`timeout_s`) fails at render. Any other allocation field also fails.
+`optuna.timeout_s` is a per-worker trial budget and stays a choice. The
+`run`, `source` and `container` mappings are written by render; a template
+does not declare them.
 
 Templates use `acc_bscls`. Use `acc_debug` for any run that fits its two-hour
 limit: its QOS priority is 10000 against 100 for `acc_bscls`, but it holds one
@@ -45,17 +67,19 @@ worker count. Cross-validation uses up to `N` concurrent folds, with ten folds
 and four GPUs in the production template. `N` must be between one and four.
 The coordinator sets the Snakemake CPU, job, and GPU limits from the allocation.
 
-Preprocessing runs no GPU step, so a `workflow.kind: preprocess` config may
-request one GPP node instead:
+Preprocessing runs no GPU step, so a `workflow.kind: preprocess` template may
+choose one GPP node instead:
 
-```text
-partition=gpp
-qos=gp_bscls or gp_debug
-nodes=1
-tasks=1
-cpus_per_task=1..112
-(no gres)
+```yaml
+resources:
+  allocation:
+    partition: gpp
+    qos: gp_debug           # or gp_bscls
+    cpus_per_task: 48       # 1..112
+    runtime: 90
 ```
+
+Render adds `account=bsc08`, `nodes=1`, `tasks=1` and `gres=none`.
 
 GPP grants about 1.87 GB of memory per CPU, so `cpus_per_task` sizes the
 memory of the step. The dispatcher passes `--gres=none` to override the GPU
@@ -594,10 +618,10 @@ remain unsupported until source-level aggregation is defined.
 ## CUDA MPS worker packing
 
 Set `resources.allocation.mps_clients_per_gpu` to K to run K HPO or ablation
-workers on each GPU. The default is 1 and keeps one worker per GPU. For K above
-1, `gres` is `gpu:G`, the worker count is `G * K`, `tasks` equals the worker
-count, and `cpus_per_task` is `20 * G / tasks`. Only `hpo` and `ablation` kinds
-accept K above 1.
+workers on each GPU. The default is 1 and keeps one worker per GPU. The worker
+count must be `G * K`. Render then writes `gres` as `gpu:G`, `tasks` as the
+worker count, and `cpus_per_task` as `20 * G / tasks`. Only `hpo` and
+`ablation` kinds accept K above 1.
 
 All workers run in one Slurm step that sees all G GPUs. Rank r uses GPU `r // K`,
 selected by UUID. The first rank on each GPU starts one MPS daemon for that GPU

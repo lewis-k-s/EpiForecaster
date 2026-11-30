@@ -208,6 +208,35 @@ chooses.
    A: Yes. It is a fact of the project, not of a run. The allocation module
    owns it, as it already owns the partition limits.
 
+### Implementation notes
+
+- `derive_resources(template) -> dict` in `run_config.py` returns a copy of
+  the template with the full allocation and the ablation `timeout_s`.
+  `render_config` calls it on the loaded template. The allocation golden test
+  (`tests/test_workflow_allocation_golden.py`) and the loop 1 step golden test
+  call it too, in place of a full render.
+- Deviation from answer 4: the rendered allocation always holds all nine
+  fields. A template that omits `mps_clients_per_gpu` now renders
+  `mps_clients_per_gpu: 1`, and a CPU partition renders `gres: none`. Before,
+  validation added these two values at read time. The dispatch request does
+  not change, because it already carried both values. Reason: a default is set
+  at render, not by a later reader.
+- `derive_resources` runs `validate_workflow_contract` first, because it reads
+  the worker count and the close-out seconds. The contract no longer checks
+  the ablation `timeout_s`.
+- The checks that the derivation needs are in `derive_resources`: the
+  allowed template fields, the MPS clients (only `hpo` and `ablation` accept
+  more than one), and whether the worker count fits one ACC node. A template
+  field that is not a choice fails, so the explicit-memory pattern
+  (`mem_mb`, `mem_mb_per_cpu`, `slurm_extra`) and `gpu`/`gpus` checks are
+  gone. `validate_mn5_allocation` checks a rendered config: all nine fields
+  and no other field, the partition for the workflow kind, the QOS, the
+  `acc_interactive` limits and the CPU ceiling of a CPU partition.
+- The rewrite also removed `partition: acc`, because ACC is the default.
+- Three copy-and-fill templates (`mn5_evaluate.yaml` and the two
+  `mn5_synth_pretrain_finetune*.template.yaml`) have no checkpoint. The
+  allocation golden test fills one in, as a person does before render.
+
 ### Acceptance
 
 - No template under `workflow/config/` sets a derived field or an empty
