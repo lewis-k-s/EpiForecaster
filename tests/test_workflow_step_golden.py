@@ -32,6 +32,7 @@ GOLDEN_ROOT = Path(__file__).resolve().parent / "golden/workflow_steps"
 TEMPLATES = REPO_ROOT / "workflow/config"
 # The dependency contract lists every file of the source inventory, so the
 # list changes when a file is added. The golden records the command without it.
+HOST_PYTHON = re.compile(r"<HOST_BIN>/python3(?:\.\d+)?(?=\s|$)")
 SOURCE_ARGUMENT = re.compile(r" --source <SOURCE_ROOT>/\S+")
 
 
@@ -157,6 +158,8 @@ def _normalize(command: str, tmp_path: Path) -> str:
     ]
     for value, token in replacements:
         command = command.replace(value, token)
+    # The venv names its interpreter python or python3; both are the host Python.
+    command = HOST_PYTHON.sub("<HOST_BIN>/python", command)
     return SOURCE_ARGUMENT.sub("", command)
 
 
