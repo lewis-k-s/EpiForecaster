@@ -71,9 +71,10 @@ tested without a trainer):
   scale fit and the startup report;
 - `training/run_artifacts.py`: the setup files of the run directory.
 
-Golden proof: `tests/test_trainer_golden.py` traces three small CPU trainings
-(fixed weighting, GradNorm, resume). `UPDATE_TRAINER_GOLDEN=1` writes it again
-when a change is intended.
+Proof of the split: a golden trace of three small CPU trainings (fixed
+weighting, GradNorm, resume) gave identical records before and after the split,
+and again on master `8671dbf` merged with commit `1a4c94c`. The trace test and
+its files were then removed; check out `1a4c94c` to run it again.
 
 ## Deepening candidates (walk 1)
 
@@ -109,4 +110,4 @@ Constants with more than one source: the Gamma bounds (`configs.py` and
   (`residual_schedule_state`) are now functions in `training/schedulers.py`
   with their own tests. A small real training with a forced non-finite loss
   tests the non-finite halt. No test covers the global step in block-build
-  records, because the golden trace has no curriculum case.
+  records.
