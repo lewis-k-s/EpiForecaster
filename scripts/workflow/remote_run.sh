@@ -28,7 +28,6 @@ TOOLING_PYTHON=""
 SNAKEMAKE_BIN=""
 SNAKEMAKE_VERSION=""
 WORKFLOW_KIND=""
-WORKFLOW_TARGET=""
 ACCOUNT=""
 PARTITION=""
 QOS=""
@@ -91,7 +90,6 @@ load_dispatch_request() {
       snakemake_bin) SNAKEMAKE_BIN="$value" ;;
       snakemake_version) SNAKEMAKE_VERSION="$value" ;;
       workflow_kind) WORKFLOW_KIND="$value" ;;
-      workflow_target) WORKFLOW_TARGET="$value" ;;
       account) ACCOUNT="$value" ;;
       partition) PARTITION="$value" ;;
       qos) QOS="$value" ;;
@@ -119,7 +117,7 @@ validate_dispatch_request() {
     SCHEMA_VERSION RUN_ID RUN_ROOT RUN_PARENT SOURCE_ROOT \
     SOURCE_SNAPSHOT_SHA256 CONFIG_SHA256 CONTAINER_SIF \
     CONTAINER_DIGEST_FILE TOOLING_KEY TOOLING_PYTHON SNAKEMAKE_BIN \
-    SNAKEMAKE_VERSION WORKFLOW_KIND WORKFLOW_TARGET ACCOUNT PARTITION QOS \
+    SNAKEMAKE_VERSION WORKFLOW_KIND ACCOUNT PARTITION QOS \
     NODES TASKS CPUS_PER_TASK GRES RUNTIME MPS_CLIENTS_PER_GPU \
     CLOSEOUT_SIGNAL_SECONDS; do
     if [ -z "${!field}" ]; then

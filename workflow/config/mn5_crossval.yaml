@@ -1,6 +1,5 @@
 workflow:
   kind: crossval
-  target: crossval
 
 dvc:
   targets:

@@ -1,31 +1,31 @@
 """HPO promotion and post-promotion checkpoint cleanup."""
 
 
-if WORKFLOW_KIND == "hpo":
+if PLAN.hpo is not None:
     rule promote_best_model:
         input:
-            selection=str(SELECTION),
-            evaluation=str(EVALUATION_MANIFEST),
-            evaluation_artifacts=EVALUATION_ARTIFACTS,
-            manifest=str(MANIFEST),
+            selection=str(PLAN.hpo.selection),
+            evaluation=str(PLAN.evaluation.manifest),
+            evaluation_artifacts=[str(path) for path in PLAN.evaluation.artifacts],
+            manifest=str(RUN.manifest),
             dependencies=str(DEPENDENCY_CONTRACTS["promotion"]),
         output:
-            str(PROMOTED)
+            str(PLAN.hpo.promoted)
         log:
             str(RUN_ROOT / "logs/promote_best_model.log")
         params:
             command=STEPS.dvc_step(
-                "promote", mode="push", promotion_root=PROMOTION_ROOT
+                "promote", mode="push", promotion_root=str(PLAN.hpo.promotion_root)
             )
         shell:
             "{params.command} > {log:q} 2>&1"
 
     rule cleanup_losing_checkpoints:
         input:
-            promoted=str(PROMOTED),
-            selection=str(SELECTION),
+            promoted=str(PLAN.hpo.promoted),
+            selection=str(PLAN.hpo.selection),
         output:
-            str(CHECKPOINTS_CLEANED)
+            str(PLAN.hpo.checkpoints_cleaned)
         log:
             str(RUN_ROOT / "logs/cleanup_losing_checkpoints.log")
         params:

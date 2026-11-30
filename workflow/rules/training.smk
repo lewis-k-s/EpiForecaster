@@ -1,15 +1,17 @@
 """Single-model training and its explicit checkpoint contract."""
 
 
-if WORKFLOW_KIND == "train":
+if PLAN.training is not None:
+    TRAINING = PLAN.training
+
     rule train_model:
         input:
-            data=str(DATA_MANIFEST),
+            data=str(RUN.data_manifest),
             dependencies=str(DEPENDENCY_CONTRACTS["training"]),
         output:
-            checkpoint=str(TRAINING_CHECKPOINT),
-            manifest=str(TRAINING_MANIFEST),
-            marker=str(TRAINING_DONE),
+            checkpoint=str(TRAINING.checkpoint),
+            manifest=str(TRAINING.manifest),
+            marker=str(TRAINING.done),
         threads:
             CPUS_PER_TASK
         resources:
@@ -24,35 +26,37 @@ if WORKFLOW_KIND == "train":
 
     rule export_training_provenance:
         input:
-            training=str(TRAINING_MANIFEST),
-            run_manifest=str(MANIFEST),
-            data=str(DATA_MANIFEST),
+            training=str(TRAINING.manifest),
+            run_manifest=str(RUN.manifest),
+            data=str(RUN.data_manifest),
             dependencies=str(DEPENDENCY_CONTRACTS["training"]),
         output:
-            str(TRAINING_PROVENANCE)
+            str(TRAINING.provenance)
+        params:
+            model_root=str(TRAINING.model_root)
         log:
             str(RUN_ROOT / "logs/export_training_provenance.log")
         shell:
             "PYTHONPATH={SOURCE_ROOT:q} {HOST_PYTHON:q} "
             "-m scripts.analysis.query_run_provenance "
-            "{TRAINING_ROOT:q} --run-manifest {input.run_manifest:q} "
+            "{params.model_root:q} --run-manifest {input.run_manifest:q} "
             "--output {output:q} --compact > {log:q} 2>&1"
 
 
-    if TRAINING_EVIDENCE_RETENTION == "dvc":
+    if TRAINING.evidence_retention == "dvc":
         rule retain_training_evidence:
             input:
-                provenance=str(TRAINING_PROVENANCE),
-                training=str(TRAINING_MANIFEST),
+                provenance=str(TRAINING.provenance),
+                training=str(TRAINING.manifest),
             output:
-                str(TRAINING_EVIDENCE_RECORD)
+                str(TRAINING.evidence_record)
             log:
                 str(RUN_ROOT / "logs/retain_training_evidence.log")
             params:
                 command=STEPS.dvc_step(
                     "retain-training-evidence",
                     "--model-root",
-                    CONTAINER_RUN / TRAINING_ROOT.relative_to(RUN_ROOT),
+                    STEPS.container_path(TRAINING.model_root),
                     mode="push",
                     promotion_root=str(RUN_ROOT / "evidence"),
                 )

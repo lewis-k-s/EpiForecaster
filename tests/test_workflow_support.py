@@ -30,7 +30,13 @@ from scripts.hpo.trial_artifacts import (
     best_model_path,
     trial_directory,
 )
-from scripts.workflow import dvc_workspace, pinned_inputs, run_config, run_support
+from scripts.workflow import (
+    dvc_workspace,
+    pinned_inputs,
+    run_config,
+    run_plan,
+    run_support,
+)
 from tests.dvc_test_helpers import publish_pointer, remote_object
 from workflow.steps import StepBuilder
 from training.training_dynamics import (
@@ -40,6 +46,15 @@ from training.training_dynamics import (
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _training_paths(config: dict, run_root: Path) -> tuple[Path, Path]:
+    """Return the checkpoint and the model root of a train config."""
+    training = config["training"]
+    paths = run_plan.training_paths(
+        run_root, training["experiment_name"], training["model_id"]
+    )
+    return paths.checkpoint, paths.model_root
 
 
 def _complete_training_dynamics(model_root: Path) -> dict[str, object]:
@@ -111,7 +126,7 @@ def test_ablation_smoke_uses_bounded_declarative_matrix() -> None:
         REPO_ROOT / "workflow/config/mn5_ablation_smoke.yaml"
     )
 
-    assert smoke["workflow"] == {"kind": "ablation", "target": "ablation"}
+    assert smoke["workflow"] == {"kind": "ablation"}
     assert smoke["ablation"] == {
         "study_name": "epiforecaster_ablation_smoke_v1",
         "campaign": "configs/campaigns/ablation_smoke_v1.yaml",
@@ -144,7 +159,7 @@ def test_coverage_smoke_exercises_full_campaign_subset() -> None:
         REPO_ROOT / "workflow/config/mn5_ablation_coverage_smoke.yaml"
     )
 
-    assert smoke["workflow"] == {"kind": "ablation", "target": "ablation"}
+    assert smoke["workflow"] == {"kind": "ablation"}
     assert smoke["ablation"] == {
         "study_name": "epiforecaster_ablation_default_smoke_v2",
         "campaign": "configs/campaigns/ablation_default_v2.yaml",
@@ -250,7 +265,12 @@ def _workflow_config(run_root: Path, source_root: Path) -> dict:
             "search_space": "default",
             "overrides": [],
         },
-        "evaluation": {"split": "test", "granular": False, "overrides": []},
+        "evaluation": {
+            "enabled": True,
+            "split": "test",
+            "granular": False,
+            "overrides": [],
+        },
         "promotion": {"root": str(run_root / "promoted")},
         "resources": resources,
     }
@@ -412,7 +432,7 @@ def test_dispatch_request_pins_submission_contract(tmp_path: Path) -> None:
     assert request["run_root"] == str(run_root)
     assert request["source_root"] == str(source_root)
     assert request["workflow_kind"] == "hpo"
-    assert request["workflow_target"] == "hpo"
+    assert "workflow_target" not in request
     assert request["tasks"] == "4"
     assert request["cpus_per_task"] == "20"
     assert request["gres"] == "gpu:4"
@@ -557,7 +577,6 @@ def test_prepare_run_writes_provenance_identity(tmp_path: Path) -> None:
         "snakemake_config_sha256": run_support.sha256_file(config_path),
         "dispatch_request_sha256": dispatch_sha256,
         "workflow_kind": "hpo",
-        "workflow_target": "hpo",
         "study_name": "test-study",
     }
     assert manifest["workflow"]["version"] == version("snakemake")
@@ -599,7 +618,7 @@ def test_prepare_run_pins_evaluation_checkpoint_bytes(
     external_checkpoint.parent.mkdir()
     external_checkpoint.write_bytes(b"original checkpoint")
     config = _workflow_config(run_root, source_root)
-    config["workflow"].update({"kind": "evaluate", "target": "evaluate"})
+    config["workflow"].update({"kind": "evaluate"})
     config["evaluation"]["checkpoint"] = str(external_checkpoint)
     config.pop("optuna")
     config.pop("promotion")
@@ -714,7 +733,7 @@ def test_prepare_run_pins_training_initialization_checkpoint(
     external_checkpoint.parent.mkdir()
     external_checkpoint.write_bytes(b"pretrained checkpoint")
     config = _workflow_config(run_root, source_root)
-    config["workflow"].update({"kind": "train", "target": "train_evaluate"})
+    config["workflow"].update({"kind": "train"})
     config["training"] = {
         "base_config": "configs/production_only/train_epifor_mn5_full.yaml",
         "experiment_name": "fine-tune",
@@ -801,7 +820,8 @@ def test_prepare_run_pins_training_resume_checkpoints(tmp_path: Path) -> None:
     )
     external_resume, external_best = _write_resume_pair(tmp_path / "previous")
     config = _workflow_config(run_root, source_root)
-    config["workflow"].update({"kind": "train", "target": "train"})
+    config["workflow"].update({"kind": "train"})
+    config["evaluation"]["enabled"] = False
     config["training"] = {
         "base_config": "configs/production_only/train_epifor_mn5_full.yaml",
         "experiment_name": "pretrain",
@@ -1099,10 +1119,10 @@ def test_mn5_allocation_rejects_invalid_acc_choices(
 def _gpp_preprocess_allocation(config: dict) -> None:
     """Make the fixture a rendered GPP preprocessing config."""
     config["workflow"]["kind"] = "preprocess"
-    config["workflow"]["target"] = "preprocess"
     config["preprocessing"] = {
         "base_config": "configs/production_only/preprocess.yaml",
         "dataset_name": "synthetic_smoke",
+        "promote": True,
     }
     for section in ("optuna", "evaluation", "promotion"):
         config.pop(section, None)
@@ -1515,7 +1535,12 @@ def test_finalize_ablation_runs_analysis_only_after_complete_matrix(
 
     run_root = tmp_path / "run"
     config = {
-        "ablation": {"study_name": "ablation-study", "campaign": str(campaign_path)}
+        "workflow": {"kind": "ablation"},
+        "ablation": {
+            "study_name": "ablation-study",
+            "campaign": str(campaign_path),
+            "workers": 1,
+        },
     }
     config_path = run_root / "config.yaml"
     config_path.parent.mkdir(parents=True)
@@ -1565,6 +1590,7 @@ def test_finalize_crossval_validates_folds_and_aggregates_scalar_metrics(
     split_manifest = tmp_path / "split_manifest.json"
     split_manifest.write_text("{}")
     config = {
+        "workflow": {"kind": "crossval"},
         "crossval": {
             "campaign_id": "campaign-a",
             "folds": 2,
@@ -1636,6 +1662,7 @@ def test_crossval_fold_builds_isolated_train_evaluate_config(
     split_manifest.parent.mkdir(parents=True)
     split_manifest.write_text("{}")
     config = {
+        "workflow": {"kind": "crossval"},
         "crossval": {
             "campaign_id": "campaign-a",
             "base_config": "configs/production_only/train.yaml",
@@ -1657,9 +1684,7 @@ def test_crossval_fold_builds_isolated_train_evaluate_config(
         fold_config = run_support.load_yaml(path)
         captured["config"] = fold_config
         captured["source"] = source
-        checkpoint, model_root = run_support.training_artifact_paths(
-            fold_config, fold_root
-        )
+        checkpoint, model_root = _training_paths(fold_config, fold_root)
         checkpoint.parent.mkdir(parents=True)
         checkpoint.write_bytes(b"fold checkpoint")
         training_dynamics = _complete_training_dynamics(model_root)
@@ -1685,7 +1710,8 @@ def test_crossval_fold_builds_isolated_train_evaluate_config(
 
     fold_config = captured["config"]
     assert isinstance(fold_config, dict)
-    assert fold_config["workflow"] == {"kind": "train", "target": "train_evaluate"}
+    assert fold_config["workflow"] == {"kind": "train"}
+    assert fold_config["evaluation"]["enabled"] is True
     assert fold_config["training"]["model_id"] == "model"
     assert "training.crossval_fold_index=1" in fold_config["training"]["overrides"]
     assert "training.crossval_num_folds=3" in fold_config["training"]["overrides"]
@@ -1771,6 +1797,8 @@ def test_retain_training_evidence_publishes_one_dvc_directory(
         yaml.safe_dump(
             {
                 "run": {"id": "run-1"},
+                "workflow": {"kind": "train"},
+                "evaluation": {"enabled": False},
                 "training": {
                     "experiment_name": "single",
                     "model_id": "model",
@@ -1831,6 +1859,7 @@ def _workflow_mode_config(kind: str, run_root: Path) -> dict:
         )
         config["evaluation"] = {
             **template["evaluation"],
+            "enabled": True,
             "checkpoint": str(run_root / "inputs/best_model.pt"),
         }
         config["resources"] = template["resources"]
@@ -1915,11 +1944,11 @@ def test_single_training_dag_has_distinct_train_and_evaluate_entities(
     )
     assert re.search(r"^total\s+8$", train_result.stdout, re.MULTILINE)
 
+    config["evaluation"]["enabled"] = True
+    config_path.chmod(0o644)
+    config_path.write_text(yaml.safe_dump(config))
     composed_result = _run_workflow_dry_run(
-        config_path,
-        run_root,
-        tmp_path / "home-composed",
-        "train_evaluate",
+        config_path, run_root, tmp_path / "home-composed"
     )
     assert composed_result.returncode == 0, (
         composed_result.stdout + composed_result.stderr
@@ -1940,7 +1969,6 @@ def test_single_training_smoke_default_dag_reaches_evaluation(
     smoke = yaml.safe_load(
         (REPO_ROOT / "workflow/config/mn5_train_smoke.yaml").read_text()
     )
-    config["workflow"]["target"] = smoke["workflow"]["target"]
     config["training"] = smoke["training"]
     config["evaluation"] = smoke["evaluation"]
     config["resources"] = smoke["resources"]
@@ -1970,7 +1998,7 @@ def test_profiled_training_dag_retains_one_dvc_evidence_pack(
     profiled = run_config.load_template(
         REPO_ROOT / "workflow/config/mn5_train_smoke.yaml"
     )
-    profiled["workflow"]["target"] = "train"
+    profiled["evaluation"]["enabled"] = False
     profiled["provenance"] = {"training_evidence_retention": "dvc"}
     profiled["evaluation"]["granular"] = True
     config["workflow"] = profiled["workflow"]
@@ -2071,7 +2099,7 @@ def test_ablation_suite_uses_one_four_gpu_allocation_and_one_study_each(
     load_targets = run_config.load_template(
         REPO_ROOT / "workflow/config/mn5_ablation.yaml"
     )["dvc"]["targets"]
-    config["workflow"].update(kind="ablation_suite", target="ablation_suite")
+    config["workflow"].update(kind="ablation_suite")
     config["ablation_suite"] = {
         "closeout_signal_seconds": 1200,
         "studies": [
@@ -2110,10 +2138,15 @@ def test_ablation_suite_uses_one_four_gpu_allocation_and_one_study_each(
 
 
 def test_ablation_suite_manifest_requires_both_studies(tmp_path: Path) -> None:
+    studies = []
+    for name in ("temporal", "spatial"):
+        campaign = tmp_path / f"{name}.yaml"
+        campaign.write_text(yaml.safe_dump({"campaign_id": name}))
+        studies.append({"study_name": name, "campaign": campaign.name})
     config = {
-        "ablation_suite": {
-            "studies": [{"study_name": "temporal"}, {"study_name": "spatial"}]
-        }
+        "run": {"source_root": str(tmp_path)},
+        "workflow": {"kind": "ablation_suite"},
+        "ablation_suite": {"studies": studies},
     }
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump(config))
@@ -2310,6 +2343,7 @@ def test_train_model_records_deterministic_checkpoint(
     base_config.write_text("env: test\n")
     config = {
         "workflow": {"kind": "train"},
+        "evaluation": {"enabled": False},
         "training": {
             "base_config": "configs/train.yaml",
             "experiment_name": "single",
@@ -2325,7 +2359,7 @@ def test_train_model_records_deterministic_checkpoint(
 
     def fake_run(command, *, cwd=None, env=None):
         captured.update(command=command, cwd=cwd, env=env)
-        checkpoint, _ = run_support.training_artifact_paths(config, run_root)
+        checkpoint, _ = _training_paths(config, run_root)
         checkpoint.parent.mkdir(parents=True)
         checkpoint.write_bytes(b"trained")
         _complete_training_dynamics(checkpoint.parents[1])
@@ -2334,7 +2368,7 @@ def test_train_model_records_deterministic_checkpoint(
 
     marker = run_support.train_model(config_path, source_root, run_root)
 
-    checkpoint, model_root = run_support.training_artifact_paths(config, run_root)
+    checkpoint, model_root = _training_paths(config, run_root)
     metadata = json.loads(marker.read_text())
     training_manifest = model_root / "training_manifest.json"
     assert checkpoint == model_root / "checkpoints/best_model.pt"
@@ -2371,6 +2405,7 @@ def test_train_model_uses_validated_pinned_initialization_checkpoint(
     source.write_bytes(b"pretrained")
     config = {
         "workflow": {"kind": "train"},
+        "evaluation": {"enabled": False},
         "training": {
             "base_config": "configs/train.yaml",
             "experiment_name": "fine-tune",
@@ -2387,7 +2422,7 @@ def test_train_model_uses_validated_pinned_initialization_checkpoint(
 
     def fake_run(command, *, cwd=None, env=None):
         captured["command"] = command
-        checkpoint, _ = run_support.training_artifact_paths(config, run_root)
+        checkpoint, _ = _training_paths(config, run_root)
         checkpoint.parent.mkdir(parents=True)
         checkpoint.write_bytes(b"fine-tuned")
         _complete_training_dynamics(checkpoint.parents[1])
@@ -2425,6 +2460,7 @@ def _resume_training_run(
     resume, best = _write_resume_pair(tmp_path / "previous", **pair_options)
     config = {
         "workflow": {"kind": "train"},
+        "evaluation": {"enabled": False},
         "training": {
             "base_config": "configs/train.yaml",
             "experiment_name": "pretrain",
@@ -2450,7 +2486,7 @@ def test_train_model_resumes_from_pinned_checkpoint_and_seeds_best(
     config, config_path, run_root, source_root, pinned_best = _resume_training_run(
         tmp_path
     )
-    checkpoint, model_root = run_support.training_artifact_paths(config, run_root)
+    checkpoint, model_root = _training_paths(config, run_root)
     if stale_best is not None:
         checkpoint.parent.mkdir(parents=True)
         checkpoint.write_bytes(stale_best)
@@ -2492,7 +2528,7 @@ def test_train_model_rejects_inconsistent_resume_pair(
     config, config_path, run_root, source_root, _ = _resume_training_run(
         tmp_path, **pair_options
     )
-    checkpoint, _ = run_support.training_artifact_paths(config, run_root)
+    checkpoint, _ = _training_paths(config, run_root)
 
     def fail_run(command, *, cwd=None, env=None):
         raise AssertionError("training must not start for an inconsistent pair")
@@ -2563,6 +2599,10 @@ def test_promotion_refuses_to_overwrite_existing_run(tmp_path: Path) -> None:
         raise AssertionError("Promotion unexpectedly overwrote an existing run")
 
 
+def _hpo_plan(run_root: Path) -> run_plan.RunPlan:
+    return run_plan.plan_run(_workflow_config(run_root, run_root / "source"), run_root)
+
+
 def _write_promotion_evidence(run_root: Path) -> tuple[Path, Path]:
     source_checkpoint = (
         run_root / "optuna/trials/test-study/trial-000000/checkpoints/best_model.pt"
@@ -2611,7 +2651,7 @@ def test_promotion_integrity_rejects_tampered_selected_checkpoint(
     checkpoint.write_bytes(b"tampered")
 
     with pytest.raises(ValueError, match="promotion SHA-256"):
-        run_support._promotion_integrity(run_root)
+        run_support._promotion_integrity(_hpo_plan(run_root))
 
 
 def test_promotion_integrity_rejects_tampered_evaluation_artifact(
@@ -2622,7 +2662,7 @@ def test_promotion_integrity_rejects_tampered_evaluation_artifact(
     summary.write_text('{"loss": 99}\n')
 
     with pytest.raises(ValueError, match="Evaluation artifact failed"):
-        run_support._promotion_integrity(run_root)
+        run_support._promotion_integrity(_hpo_plan(run_root))
 
 
 def test_promotion_integrity_accepts_selected_and_evaluated_hashes(
@@ -2631,7 +2671,7 @@ def test_promotion_integrity_accepts_selected_and_evaluated_hashes(
     run_root = tmp_path / "run"
     checkpoint, summary = _write_promotion_evidence(run_root)
 
-    assert run_support._promotion_integrity(run_root) == {
+    assert run_support._promotion_integrity(_hpo_plan(run_root)) == {
         "outputs/best_model.pt": run_support.sha256_file(checkpoint),
         "outputs/evaluation/test_summary.json": run_support.sha256_file(summary),
     }
@@ -3667,7 +3707,7 @@ def _write_init_campaign(
 
 def _ablation_init_config(run_root: Path, source_root: Path, campaign: str) -> dict:
     config = _workflow_config(run_root, source_root)
-    config["workflow"].update({"kind": "ablation", "target": "ablation"})
+    config["workflow"].update({"kind": "ablation"})
     config["ablation"] = {
         "study_name": "transfer",
         "campaign": campaign,

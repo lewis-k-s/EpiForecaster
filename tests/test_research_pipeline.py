@@ -83,7 +83,7 @@ def test_research_evaluation_publishes_complete_attempt_and_restores(
         Path("workflow/config/mn5_train.yaml").read_text()
     )
     workflow["evaluation"].update(
-        split="val", granular=True, research_outputs=True, overrides=[]
+        enabled=True, split="val", granular=True, research_outputs=True, overrides=[]
     )
     root = tmp_path / "run"
     root.mkdir()

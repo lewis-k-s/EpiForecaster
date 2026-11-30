@@ -18,9 +18,18 @@ import xarray as xr
 import yaml
 
 from data.preprocess.zarr_layout import write_dataset
-from scripts.workflow import attempts, run_support
+from scripts.workflow import attempts, run_plan, run_support
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _training_paths(config: dict, run_root: Path) -> tuple[Path, Path]:
+    """Return the checkpoint and the model root of a train config."""
+    training = config["training"]
+    paths = run_plan.training_paths(
+        run_root, training["experiment_name"], training["model_id"]
+    )
+    return paths.checkpoint, paths.model_root
 
 
 def _snakemake(snakefile: Path, target: str) -> subprocess.CompletedProcess:
@@ -87,11 +96,21 @@ from pathlib import Path
 RUN_ROOT = Path({str(tmp_path)!r})
 SOURCE_ROOT = RUN_ROOT
 WORKFLOW_KIND = {kind!r}
-JOURNAL = RUN_ROOT / "study.journal"
-WORKERS_COMPLETE = RUN_ROOT / "complete.done"
-DATA_MANIFEST = RUN_ROOT / "data.json"
+from types import SimpleNamespace
+STUDY = SimpleNamespace(
+    journal=RUN_ROOT / "study.journal",
+    workers_complete=RUN_ROOT / "complete.done",
+    workers_done=RUN_ROOT / "complete.done",
+    workers=1,
+)
+class _Ablation:
+    workers = 1
+    def study(self, name=None): return STUDY
+PLAN = SimpleNamespace(
+    hpo=STUDY if WORKFLOW_KIND == "hpo" else None, ablation=_Ablation()
+)
+RUN = SimpleNamespace(data_manifest=RUN_ROOT / "data.json")
 DEPENDENCY_CONTRACTS = {{{kind!r}: RUN_ROOT / "dependencies.json"}}
-STUDY_WORKERS = 1
 CPUS_PER_TASK = 20
 config = {{}}
 def hpo_worker_arguments(config): return []
@@ -165,6 +184,7 @@ def test_crossval_retries_only_incomplete_attempt_and_reuses_completed_fold(
     source.mkdir()
     (source / "split.json").write_text("{}")
     config = {
+        "workflow": {"kind": "crossval"},
         "crossval": {
             "campaign_id": "test",
             "folds": 2,
@@ -180,9 +200,7 @@ def test_crossval_retries_only_incomplete_attempt_and_reuses_completed_fold(
 
     def train(path, source_root, attempt):
         calls.append(attempt)
-        checkpoint, model = run_support.training_artifact_paths(
-            run_support.load_yaml(path), attempt
-        )
+        checkpoint, model = _training_paths(run_support.load_yaml(path), attempt)
         checkpoint.parent.mkdir(parents=True)
         checkpoint.write_bytes(b"checkpoint")
         if len(calls) == 1:
@@ -224,6 +242,7 @@ def test_preprocessing_retry_and_restore_do_not_repeat_completed_work(
                 "preprocessing": {
                     "base_config": "preprocess.yaml",
                     "dataset_name": "tiny",
+                    "promote": True,
                 },
             }
         )
@@ -285,6 +304,7 @@ def test_preprocessing_builds_node_local_and_copies_into_attempt(tmp_path, monke
                 "preprocessing": {
                     "base_config": "preprocess.yaml",
                     "dataset_name": "tiny",
+                    "promote": True,
                     "node_local_output": True,
                 },
             }
@@ -505,7 +525,7 @@ from pathlib import Path
 import json, sys, time
 root = Path(sys.argv[1])
 stage, fold = sys.argv[2:]
-fold_root = root / "fold-" / fold
+fold_root = root / f"fold-{fold}"
 with (root / "events").open("a") as handle:
     handle.write(f"{stage} {fold}\\n")
 if stage == "training":
@@ -522,6 +542,7 @@ else:
     assert (fold_root / "fold_training_manifest.json").exists()
     names = ["outputs/evaluation/test_summary.json",
              "outputs/evaluation/test_node_metrics.csv",
+             "outputs/evaluation/test_node_metrics_per_head.csv",
              "outputs/evaluation/evaluation_manifest.json", "fold_manifest.json"]
 for name in names:
     path = fold_root / name
@@ -534,20 +555,38 @@ if stage == "evaluation":
     prelude = f"""
 from pathlib import Path
 import shlex
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from scripts.workflow.run_plan import CrossvalPaths
 RUN_ROOT = Path({str(tmp_path)!r})
 WORKFLOW_KIND = "crossval"
-DATA_MANIFEST = RUN_ROOT / "data.json"
+RUN = SimpleNamespace(data_manifest=RUN_ROOT / "data.json")
 DEPENDENCY_CONTRACTS = {{stage: RUN_ROOT / "dependencies.json" for stage in ("crossval", "evaluation")}}
-CROSSVAL_FOLD_ROOT = RUN_ROOT / "fold-" / "{{fold}}"
-CROSSVAL_EVALUATION_ARTIFACTS = [str(CROSSVAL_FOLD_ROOT / "outputs/evaluation" / name) for name in ("test_summary.json", "test_node_metrics.csv")]
-WORKER_IDS = ["000", "001"]
+PLAN = SimpleNamespace(
+    crossval=CrossvalPaths(
+        campaign_id="test",
+        fold_ids=("000", "001"),
+        output_dir=RUN_ROOT,
+        fold_metrics=RUN_ROOT / "fold_metrics.csv",
+        aggregate_metrics=RUN_ROOT / "aggregate_metrics.csv",
+        manifest=RUN_ROOT / "crossval_manifest.json",
+        done=RUN_ROOT / "crossval.done",
+        split="test",
+        granular=False,
+        research_outputs=False,
+    )
+)
 CPUS_PER_TASK = 20
-def crossval_fold_command(stage, fold):
-    return shlex.join([{sys.executable!r}, {str(worker)!r}, str(RUN_ROOT), stage, fold])
+class _Steps:
+    def gpu_step(self, command, flag, fold, **kwargs):
+        stage = "training" if command == "crossval-train-fold" else "evaluation"
+        return shlex.join([{sys.executable!r}, {str(worker)!r}, str(RUN_ROOT), stage, fold])
+STEPS = _Steps()
 rule all:
     input:
-        expand(str(CROSSVAL_FOLD_ROOT / "fold_manifest.json"), fold=WORKER_IDS),
-        expand(CROSSVAL_EVALUATION_ARTIFACTS, fold=WORKER_IDS)
+        [str(PLAN.crossval.fold(fold).fold_manifest) for fold in PLAN.crossval.fold_ids],
+        [str(path) for fold in PLAN.crossval.fold_ids for path in PLAN.crossval.fold(fold).evaluation.artifacts]
 """
     snakefile.write_text(prelude + rules)
     result = _snakemake(snakefile, "all")
@@ -559,7 +598,7 @@ rule all:
         "training 000",
         "training 001",
     ]
-    (tmp_path / "fold-/001/outputs/evaluation/test_node_metrics.csv").unlink()
+    (tmp_path / "fold-001/outputs/evaluation/test_node_metrics.csv").unlink()
     result = _snakemake(snakefile, "all")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "events").read_text().splitlines() == events + ["evaluation 001"]
@@ -575,13 +614,17 @@ def test_preprocessing_dataset_is_a_required_dag_output(tmp_path):
 from pathlib import Path
 RUN_ROOT = Path({str(tmp_path)!r})
 SOURCE_ROOT = RUN_ROOT
-WORKFLOW_KIND = "preprocess"
-DATA_MANIFEST = RUN_ROOT / "data.json"
+from types import SimpleNamespace
+RUN = SimpleNamespace(data_manifest=RUN_ROOT / "data.json")
 DEPENDENCY_CONTRACTS = {{"preprocessing": RUN_ROOT / "dependencies.json"}}
-PREPROCESSING_DATASET = RUN_ROOT / "dataset.nc"
-PREPROCESSING_EFFECTIVE_CONFIG = RUN_ROOT / "config.yaml"
-PREPROCESSING_QA = RUN_ROOT / "qa.json"
-PREPROCESSING_DONE = RUN_ROOT / "done"
+PLAN = SimpleNamespace(
+    preprocessing=SimpleNamespace(
+        dataset=RUN_ROOT / "dataset.nc",
+        effective_config=RUN_ROOT / "config.yaml",
+        qa=RUN_ROOT / "qa.json",
+        done=RUN_ROOT / "done",
+    )
+)
 CPUS_PER_TASK = 20
 class _Steps:
     def cpu_step(self, *args, **kwargs): return {command!r}

@@ -16,11 +16,12 @@ from scripts.workflow import dvc_workspace, run_config, run_support
 
 def _preprocess_workflow() -> dict:
     return {
-        "workflow": {"kind": "preprocess", "target": "preprocess"},
+        "workflow": {"kind": "preprocess"},
         "dvc": {"targets": ["data/files/raw.zarr.dvc"]},
         "preprocessing": {
             "base_config": "configs/production_only/preprocess.yaml",
             "dataset_name": "synthetic_smoke",
+            "promote": True,
             "expected_run_count": 1,
             "required_variables": ["latent_D_true", "latent_death_flow_true"],
             "float32_variables": ["latent_D_true", "latent_death_flow_true"],
@@ -45,7 +46,6 @@ def test_preprocess_workflow_requires_safe_source_contract() -> None:
     config = _preprocess_workflow()
 
     assert run_config.validate_workflow_contract(config) == "preprocess"
-    assert run_config.workflow_target(config) == "preprocess"
     assert run_config.preprocessing_dataset_name(config) == "synthetic_smoke"
 
     config["preprocessing"]["base_config"] = "../outside.yaml"

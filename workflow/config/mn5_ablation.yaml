@@ -3,7 +3,6 @@
 
 workflow:
   kind: ablation
-  target: ablation
 
 dvc:
   targets:

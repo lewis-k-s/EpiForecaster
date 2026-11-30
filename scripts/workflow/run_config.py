@@ -74,16 +74,8 @@ WORKFLOW_KINDS = {
     "crossval",
     "preprocess",
 }
-WORKFLOW_TARGETS = {
-    "train": {"train", "train_evaluate"},
-    "evaluate": {"evaluate"},
-    "hpo": {"hpo"},
-    "ablation": {"ablation"},
-    "ablation_suite": {"ablation_suite"},
-    "crossval": {"crossval"},
-    # preprocess_qa stops after dataset QA and publishes nothing.
-    "preprocess": {"preprocess", "preprocess_qa"},
-}
+# The workflow kinds whose config has an evaluation section.
+EVALUATED_KINDS = {"train", "evaluate", "hpo", "crossval"}
 SCIENTIFIC_SOURCE_EXCLUDED_ROOTS = {
     ".agents",
     ".codex",
@@ -239,18 +231,6 @@ def workflow_kind(workflow_config: dict[str, Any]) -> str:
     return str(kind)
 
 
-def workflow_target(workflow_config: dict[str, Any]) -> str:
-    """Return the pinned public target for an immutable workflow run."""
-    kind = workflow_kind(workflow_config)
-    target = workflow_config["workflow"].get("target", kind)
-    if target not in WORKFLOW_TARGETS[kind]:
-        supported = ", ".join(sorted(WORKFLOW_TARGETS[kind]))
-        raise ValueError(
-            f"workflow.target for kind={kind!r} must be one of {supported}: {target!r}"
-        )
-    return str(target)
-
-
 def preprocessing_dataset_name(workflow_config: dict[str, Any]) -> str:
     """Return the safe output dataset stem for a preprocessing run."""
     if workflow_kind(workflow_config) != "preprocess":
@@ -332,10 +312,40 @@ def _validate_container_pin(workflow_config: dict[str, Any]) -> None:
         raise ValueError("container.expected_sha256 must be 64 lowercase hex digits")
 
 
+def _validate_flags(workflow_config: dict[str, Any], kind: str) -> None:
+    """Check the stage flags that replace the former `workflow.target`."""
+    if "target" in workflow_config["workflow"]:
+        raise ValueError(
+            "workflow.target was removed: set evaluation.enabled: false to train "
+            "without evaluation, or preprocessing.promote: false to stop after QA"
+        )
+    evaluation = workflow_config.get("evaluation")
+    if isinstance(evaluation, dict) and "enabled" in evaluation:
+        enabled = evaluation["enabled"]
+        if not isinstance(enabled, bool):
+            raise ValueError("evaluation.enabled must be Boolean")
+        if not enabled and kind != "train":
+            raise ValueError(
+                "Only workflow.kind='train' may set evaluation.enabled: false"
+            )
+    preprocessing = workflow_config.get("preprocessing")
+    if isinstance(preprocessing, dict) and "promote" in preprocessing:
+        if not isinstance(preprocessing["promote"], bool):
+            raise ValueError("preprocessing.promote must be Boolean")
+
+
+def _set_flag_defaults(document: dict[str, Any], kind: str) -> None:
+    """Write the default of each stage flag, so later readers need none."""
+    if kind in EVALUATED_KINDS:
+        document["evaluation"] = {"enabled": True, **document["evaluation"]}
+    if kind == "preprocess":
+        document["preprocessing"] = {"promote": True, **document["preprocessing"]}
+
+
 def validate_workflow_contract(workflow_config: dict[str, Any]) -> str:
     """Validate mode-specific configuration before snapshot transfer."""
     kind = workflow_kind(workflow_config)
-    workflow_target(workflow_config)
+    _validate_flags(workflow_config, kind)
     _validate_container_pin(workflow_config)
     required_sections = {
         "train": ("training", "evaluation"),
@@ -534,7 +544,9 @@ def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
     and ``cpus_per_task``. The account, the node and task counts, the CPUs per
     task on ACC, the GPUs and the ablation ``timeout_s`` follow from these
     choices, the workflow kind and its worker count. Render writes them into
-    the config, so later readers never derive them again.
+    the config, so later readers never derive them again. The defaults of the
+    stage flags `evaluation.enabled` and `preprocessing.promote` are written
+    here too.
     """
     kind = validate_workflow_contract(template)
     resources = template.get("resources")
@@ -623,6 +635,7 @@ def derive_resources(template: dict[str, Any]) -> dict[str, Any]:
                 f"{kind}.closeout_signal_seconds"
             )
         document[kind] = section
+    _set_flag_defaults(document, kind)
     return document
 
 
@@ -952,7 +965,6 @@ def write_dispatch_request(
         ("snakemake_bin", snakemake_bin),
         ("snakemake_version", workflow["snakemake_version"]),
         ("workflow_kind", workflow_kind(document)),
-        ("workflow_target", workflow_target(document)),
         *[(field, allocation[field]) for field in ALLOCATION_FIELDS],
         (
             "closeout_signal_seconds",

@@ -423,10 +423,12 @@ def _reconcile_run_root(
     workflow_valid = False
     if workflow_done is not None:
         expected_kind = config.get("workflow", {}).get("kind")
+        # Runs before the stage flags recorded a workflow target; new runs do not.
+        recorded_target = workflow_done.get("workflow_target")
         expected_target = config.get("workflow", {}).get("target", expected_kind)
         if workflow_done.get("workflow_kind") != expected_kind:
             issues.append("Workflow completion kind does not match config")
-        elif workflow_done.get("workflow_target") != expected_target:
+        elif recorded_target is not None and recorded_target != expected_target:
             issues.append("Workflow completion target does not match config")
         else:
             terminal = _relocate_run_path(

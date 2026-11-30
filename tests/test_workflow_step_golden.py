@@ -84,13 +84,13 @@ def _reuse_evidence(config: dict, tmp_path: Path) -> None:
 
 
 def _preprocess_qa(config: dict, tmp_path: Path) -> None:
-    config["workflow"]["target"] = "preprocess_qa"
+    config["preprocessing"]["promote"] = False
 
 
 def _ablation_suite(tmp_path: Path) -> dict:
     config = _template_config("mn5_ablation.yaml", tmp_path)
     config.pop("ablation")
-    config["workflow"].update(kind="ablation_suite", target="ablation_suite")
+    config["workflow"].update(kind="ablation_suite")
     config["ablation_suite"] = {
         "closeout_signal_seconds": 1200,
         "studies": [
