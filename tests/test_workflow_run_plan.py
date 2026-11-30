@@ -13,12 +13,69 @@ from scripts.workflow.run_plan import (
     ablation_study_paths,
     plan_run,
 )
-from tests.test_workflow_step_golden import (
-    _ablation_suite,
-    _evaluate_checkpoint,
-    _template_config,
-)
-from tests.test_workflow_support import REPO_ROOT
+from tests.test_workflow_support import REPO_ROOT, _workflow_config
+
+
+TEMPLATES = REPO_ROOT / "workflow/config"
+
+
+def _template_config(name: str, tmp_path: Path) -> dict:
+    """Return the template with the run values of a render, before derivation."""
+    run_root = tmp_path / "run"
+    base = _workflow_config(run_root, REPO_ROOT)
+    config = run_config.load_template(TEMPLATES / name)
+    config["run"] = base["run"]
+    config["source"] = base["source"]
+    config["container"] = base["container"]
+    config["workflow"] = {
+        **{k: v for k, v in base["workflow"].items() if k != "kind"},
+        **config["workflow"],
+    }
+    config["dvc"] = {
+        "remote": base["dvc"]["remote"],
+        "cache": base["dvc"]["cache"],
+        **config["dvc"],
+    }
+    return config
+
+
+def _evaluate_checkpoint(config: dict, tmp_path: Path) -> None:
+    checkpoint = tmp_path / "checkpoint/best_model.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"checkpoint")
+    config["evaluation"]["checkpoint"] = str(checkpoint)
+
+
+def _ablation_suite(tmp_path: Path) -> dict:
+    config = _template_config("mn5_ablation.yaml", tmp_path)
+    config.pop("ablation")
+    config["workflow"].update(kind="ablation_suite")
+    config["ablation_suite"] = {
+        "closeout_signal_seconds": 1200,
+        "studies": [
+            {
+                "study_name": study_name,
+                "campaign": campaign,
+                "workers": 4,
+                "recover_stale_running": True,
+                "sampler_seed": 52,
+                "smoketest": False,
+                "requeue_running": False,
+            }
+            for study_name, campaign in [
+                (
+                    "epiforecaster_ablation_smoke_v1",
+                    "configs/campaigns/ablation_smoke_v1.yaml",
+                ),
+                (
+                    "epiforecaster_ablation_v2",
+                    "configs/campaigns/ablation_default_v2.yaml",
+                ),
+            ]
+        ],
+    }
+    config["resources"]["allocation"].update(qos="acc_debug", runtime=120)
+    return run_config.derive_resources(config)
 
 
 def _rendered(

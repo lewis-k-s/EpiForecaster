@@ -66,17 +66,13 @@ projected net deletion was too small.
 - `attempts.py`: stage attempts.
 - `run_config.derive_resources`: the allocation of a run (loop 2). A
   template declares only `qos`, `runtime`, the worker count and the MPS
-  clients (and `partition`, `cpus_per_task` on a CPU partition). The golden
-  `tests/golden/workflow_allocations.json` locks the derived allocation of
-  every template.
+  clients (and `partition`, `cpus_per_task` on a CPU partition).
 - `scripts/workflow/run_plan.py`: the layout of a run (loop 3). The
   Snakefile builds it with the host run root; `run_support` builds it with
   the run root it gets (`/workspace/run` in the container). The two flags
   `evaluation.enabled` (train runs) and `preprocessing.promote` replace
   `workflow.target`.
-- `workflow/steps.py`: step commands (loop 1). The golden test
-  `tests/test_workflow_step_golden.py` locks every step command of 14 run
-  cases; `UPDATE_WORKFLOW_GOLDEN=1` regenerates it when a change is intended.
+- `workflow/steps.py`: step commands (loop 1).
 
 ## Deepening candidates (walk 1)
 
@@ -105,9 +101,6 @@ attempt. Code uses "publish" for promotion.
   to candidate 5 (one source contract per run).
 - `workflow/common.py` now holds only the source inventory and fingerprint
   helpers, which candidate 2 or 5 absorbs.
-- The golden test imports private helpers from
-  `tests/test_workflow_support.py`. Move them to a shared test module when
-  a third test file needs them.
 - The ranking does not change. Loop 2 (candidate 3) is still the best next
   value: it does not depend on the rule files, and its proof is a parsed
   render comparison over every template.
