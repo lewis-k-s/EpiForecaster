@@ -13,22 +13,34 @@
 - Resources: CUDA GPU, 20 CPUs, 64 batch size
 - Memory: ~80GB RAM recommended
 
-### `train_epifor_mn5_synth_pretrain_reactive_n100.yaml`
-- Production synthetic pretraining on the processed a97c812 reactive corpus
-- Invoked only through `workflow/config/mn5_synth_pretrain_reactive_n100.yaml`
+### `train_epifor_mn5_synth_pretrain_reactive_n400.yaml`
+- Production synthetic pretraining on the processed 5a2262d reactive corpus
+  (440 runs: 400 Reactive runs and 40 Baseline twins)
+- Invoked only through `workflow/config/mn5_synth_pretrain_reactive_n400.yaml`
 - Enables direct latent `S/I/H/R/death_flow` supervision for stage-1 pretraining
+- Memory: `training.curriculum.run_block_size` keeps one block of runs
+  resident. Startup builds only each run's light series state (in parallel,
+  `light_build_workers`); a block's heavy state (graph weights and context
+  tables, ~0.46 GB/run) is built when the block is reached, with the next
+  `prefetch_blocks` blocks built in the background by `block_builders` spawned
+  processes (`builder_threads` threads each), and dropped when the block ends.
+  No node-local disk is used. Per-block build and wait times are written to
+  `curriculum_block_builds.jsonl` in the run directory
 
 ### `preprocess_mn5_synth.yaml`
 - Canonical MN5 synthetic preprocessing base
-- Reads the DVC-tracked raw synthetic Zarr on project GPFS
+- Reads the DVC-tracked raw synthetic Zarr on project GPFS (the 5a2262d n400
+  corpus). The configs that built the published corpora are in their run roots
+  and at tag `archive/study-prereqs-n100-corpus`
 
-### `preprocess_mn5_synth_sirhd_v1_a97c812_reactive_n100.yaml`
-- Produces the processed a97c812 reactive corpus (the only synthetic corpus)
-- Keeps clinical observations as continuous expected reported counts and stores
-  float32 processed supervision so small positive clinical expectations and
-  latent fractions cannot underflow back to zero
-- Represents missingness only through masks and NaNs and stores wastewater as
-  raw concentration for exactly one downstream `log1p`
+### `preprocess_mn5_real.yaml`
+- Rebuilds the production real dataset `real_with_id_v2` from the staged DVC
+  directory `data/files/catalonia_real_raw_inputs_v1` and the dasymetric_mob
+  promotion `data/files/dasymetric_mob_full-20261104b`
+  (`mobility/mobility_catalonia.zarr`)
+- Scientific settings match `configs/preprocess_full.yaml` (hospitalization
+  reporting lag 7, float32 storage, `parameter_fit_end_date` unset)
+- Invoked only through `workflow/config/mn5_preprocess_real.yaml`
 
 ## Intended Usage
 
@@ -59,7 +71,7 @@ bash scripts/workflow/mn5_workflow.sh prepare <ablation-run-id> \
 
 # Synthetic pretraining (after the processed DVC pointer is published)
 bash scripts/workflow/mn5_workflow.sh prepare <pretrain-run-id> \
-  --config workflow/config/mn5_synth_pretrain_reactive_n100.yaml
+  --config workflow/config/mn5_synth_pretrain_reactive_n400.yaml
 ```
 
 The pretraining study uses fail-closed templates for initialized

@@ -58,6 +58,33 @@ def test_load_crossval_manifest_validates_exact_once_coverage(
     assert manifest.split_seed == 42
 
 
+def test_manifest_region_sets_must_be_assigned_regions(tmp_path: Path) -> None:
+    region_ids = ["a", "b", "c", "d"]
+    path = tmp_path / "manifest.json"
+    _write_manifest(path, region_ids=region_ids, folds=[["a", "c"], ["b", "d"]])
+    payload = json.loads(path.read_text())
+    payload["region_sets"] = {"base": ["a", "b"]}
+    path.write_text(json.dumps(payload))
+
+    manifest = load_crossval_fold_manifest(
+        path,
+        valid_region_ids=region_ids,
+        expected_num_folds=2,
+        expected_run_id="real",
+    )
+    assert manifest.region_sets == {"base": frozenset({"a", "b"})}
+
+    payload["region_sets"] = {"base": ["a", "z"]}
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="outside the folds"):
+        load_crossval_fold_manifest(
+            path,
+            valid_region_ids=region_ids,
+            expected_num_folds=2,
+            expected_run_id="real",
+        )
+
+
 def test_load_crossval_manifest_rejects_duplicate_assignment(
     tmp_path: Path,
 ) -> None:
@@ -97,8 +124,8 @@ def test_load_crossval_manifest_rejects_dataset_identity_mismatch(
         )
 
 
-def test_checked_representative_manifest_has_acceptance_receipt() -> None:
-    path = REPO_ROOT / "configs/crossval/representative_10fold_mobility_refined.json"
+def test_checked_production_manifest_loads_with_balanced_folds() -> None:
+    path = REPO_ROOT / "configs/crossval/representative_10fold_pop3000.json"
     payload = json.loads(path.read_text())
     valid_region_ids = sorted(
         region_id for fold in payload["folds"] for region_id in fold["region_ids"]
@@ -110,17 +137,8 @@ def test_checked_representative_manifest_has_acceptance_receipt() -> None:
         expected_num_folds=10,
         expected_run_id="real",
     )
-    diagnostics = payload["diagnostics"]["refinement"]
+    extension = payload["diagnostics"]["extension"]
 
     assert len(manifest.folds) == 10
-    assert sorted(map(len, manifest.folds)) == [16] * 9 + [17]
-    assert diagnostics["swap_count"] == 15
-    assert diagnostics["final_minimum_target_retained_flow"] >= 0.75
-    assert (
-        diagnostics["final_worst_fold_internal_flow_fraction"]
-        <= diagnostics["outlier_internal_flow_ceiling"]
-    )
-    assert (
-        diagnostics["final_balance_squared_count_deviation"]
-        <= diagnostics["baseline_balance_squared_count_deviation"]
-    )
+    assert sorted(map(len, manifest.folds)) == [28] * 10
+    assert extension["base_region_count"] + extension["added_region_count"] == 280

@@ -18,10 +18,10 @@ import yaml
 
 SCHEMA_VERSION = 1
 DATASET_ROLE_POINTERS = {
-    "real": "data/processed/real_with_id.zarr.dvc",
+    "real": "data/processed/real_with_id_v2.zarr.zip.dvc",
     "synthetic": (
         "data/processed/"
-        "synthetic_sirhd_v1_a97c812_reactive_n100_holt_damped.zarr.zip.dvc"
+        "synthetic_sirhd_v1_5a2262d_reactive_n400_holt_damped.zarr.zip.dvc"
     ),
 }
 TARGET_HEADS = {

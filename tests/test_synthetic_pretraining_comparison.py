@@ -50,8 +50,8 @@ def _write_run(
     provenance = run_dir / "training_provenance.json"
     evaluation_manifest = run_dir / "evaluation_manifest.json"
 
-    dataset_pointer = "data/processed/real_with_id.zarr.dvc"
-    dataset_output = "data/processed/real_with_id.zarr"
+    dataset_pointer = "data/processed/real_with_id_v2.zarr.zip.dvc"
+    dataset_output = "data/processed/real_with_id_v2.zarr.zip"
     dvc_md5 = "c" * 32 + ".dir"
     identity = {
         "git_sha": "a" * 40,
@@ -427,7 +427,7 @@ def test_generate_comparison_emits_provenance_checked_tables(tmp_path: Path) -> 
     assert inventory[0]["init_checkpoint_sha256"] == ""
     assert inventory[1]["init_checkpoint_sha256"] == "f" * 64
     assert (
-        "data/processed/real_with_id.zarr.dvc"
+        "data/processed/real_with_id_v2.zarr.zip.dvc"
         in inventory[0]["evaluation_dvc_targets_json"]
     )
     assert {
@@ -671,7 +671,7 @@ def test_generate_comparison_rejects_wrong_dataset_role(tmp_path: Path) -> None:
         ValueError,
         match=(
             "did not stage data/processed/"
-            "synthetic_sirhd_v1_a97c812_reactive_n100_holt_damped.zarr.zip.dvc"
+            "synthetic_sirhd_v1_5a2262d_reactive_n400_holt_damped.zarr.zip.dvc"
         ),
     ):
         generate_comparison(spec, tmp_path / "comparison")

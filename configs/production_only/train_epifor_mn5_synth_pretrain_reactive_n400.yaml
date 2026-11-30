@@ -1,18 +1,24 @@
 env: "mn5"
 
 # Production synthetic pretraining config for the closed-loop reactive corpus
-# epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100 (100 Reactive profiles +
-# 100 no-policy Baseline twins; the seed cap leaves no run excluded). Latent targets are the generator's
-# model-aligned sirhd_* partition. Stage-2 fine-tuning should use
+# epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400 (400 Reactive runs + 40
+# no-policy Baseline twins; docs/SYNTHETIC_DATA_CONTEXT.md). Latent targets are
+# the generator's model-aligned sirhd_* partition. Stage-2 fine-tuning should use
 # train_epifor_mn5_full.yaml with training.init_checkpoint_path set to the best
 # checkpoint from this run.
 #
-# Sizing: one epoch is about ten times a 20-run epoch
-# (~4.2M examples, ~131k batches, ~3.1 h at the measured compiled throughput).
-# Four epochs keep the cycle well inside one acc_bscls allocation.
+# Every setting except the dataset, the experiment name and the epoch count
+# matched the n100 pretrain config (tag archive/study-prereqs-n100-corpus); its
+# header records the sizing of the block pipeline and the choice of the asinh
+# latent scale. The
+# n400 corpus has the same dates and regions as n100 and 2.2x the runs, but each
+# run yields about half as many eligible training windows (12,893 against
+# 26,546), so one epoch is 177,063 batches of 32 (n100: 165,825), about 35 min
+# with validation in job 48641327. The light state of all 440 runs took 299 s to
+# build; the per-block heavy state is unchanged.
 
 data:
-  dataset_path: data/processed/synthetic_sirhd_v1_a97c812_reactive_n100_holt_damped.zarr.zip
+  dataset_path: data/processed/synthetic_sirhd_v1_5a2262d_reactive_n400_holt_damped.zarr.zip
   region2vec_path: outputs/region_embeddings/region_embeddings.pt
   use_valid_targets: true
   # Synthetic mobility is a fractional matrix (validated max < 1), not raw trips.
@@ -43,6 +49,11 @@ model:
     forecast_horizon: 28
     max_neighbors: 20
     gnn_depth: 2
+    # Head architecture and optimizer match train_epifor_mn5_full.yaml so the
+    # pretrained checkpoint initializes the real-data fine-tune.
+    head_d_model: 128
+    head_num_layers: 4
+    head_dropout: 0.162
     sir_physics:
       dt: 1.0
       enforce_nonnegativity: true
@@ -62,11 +73,11 @@ model:
       relevant_source_deaths: death_flow
 
 output:
-  experiment_name: mn5_epiforecaster_sirhd_v1_reactive_n100_pretrain
+  experiment_name: mn5_epiforecaster_sirhd_v1_reactive_n400_pretrain
   log_dir: outputs/training
   write_granular_eval: false
   wandb_mode: offline
-  wandb_tags: [mn5, synth, pretrain, sirhd-v1, reactive-n100, continuous-observations]
+  wandb_tags: [mn5, synth, pretrain, sirhd-v1, reactive-n400, continuous-observations]
 
 training:
   compile: true
@@ -84,9 +95,9 @@ training:
   gradient_clip_value: 5.0
   early_stopping_patience: 5
   nan_loss_patience: 5
-  epochs: 4
-  learning_rate: 0.001
-  weight_decay: 1.0e-05
+  epochs: 10
+  learning_rate: 5.52e-04
+  weight_decay: 5.94e-04
   warmup_steps: 100
   num_workers: 4
   val_workers: 2
@@ -122,16 +133,28 @@ training:
     joint:
       observation_loss: nll
       latent:
-        total_weight: 0.01
-        scaling: "none"
+        total_weight: 1.5
+        scaling: "asinh"
+        component_weights:
+          s: 0.15
+          i: 0.4
+          h: 0.15
+          r: 0.15
+          death_flow: 0.15
+        asinh_scale_fraction: 1.0e-3
         require_complete_targets: true
 
   curriculum:
     enabled: true
     active_runs: -1          # Use all available synthetic runs each epoch
     chunk_size: 512
+    run_block_size: 8        # 55 blocks of 8 runs per epoch; one block resident
+    prefetch_blocks: 1       # build the next block while this one trains
+    block_builders: 4        # spawned processes building the runs of a block
+    builder_threads: 3       # native threads per builder (4 x 3 of 20 CPUs)
+    light_build_workers: 8   # threads building all runs' light state at startup
     run_sampling: "round_robin"
     schedule:
       - start_epoch: 0
-        end_epoch: 4         # Must match training.epochs
+        end_epoch: 10        # Must match training.epochs
         synth_ratio: 1.0     # All synthetic, no real data

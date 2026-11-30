@@ -65,7 +65,7 @@ pointer and cache object. Distinguish:
   published.
 
 Synthetic pretraining is unavailable while
-`data/processed/synthetic_sirhd_v1_a97c812_reactive_n100_holt_damped.zarr.zip.dvc`
+`data/processed/synthetic_sirhd_v1_5a2262d_reactive_n400_holt_damped.zarr.zip.dvc`
 is absent. Report that gate;
 do not create or publish the pointer implicitly.
 

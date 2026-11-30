@@ -105,6 +105,9 @@ configs as alternate production interfaces.
   campaign under `configs/campaigns/` and run through the MN5 ablation workflow.
   Ad hoc single-run matrices are limited to acceptance or historical
   reproduction and are not eligible for scientific ranking.
+- After a one-shot campaign runs, remove it and its launcher template from the
+  repository. The run bundle keeps them. Do not add one-shot run configs,
+  to-do lists or planning specs to pull requests.
 - A production ablation campaign must declare every fold in the persisted
   representative manifest. Each condition and paired model seed must therefore
   evaluate every valid target region exactly once across the complete fold

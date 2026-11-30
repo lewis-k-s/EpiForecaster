@@ -1,4 +1,4 @@
-# Matched from-scratch real-data smoke for the reactive-n100 pretraining study.
+# Matched from-scratch real-data smoke for the reactive-n400 pretraining study.
 # This is a bounded pipeline diagnostic, not scientific comparison evidence.
 
 run: {}
@@ -11,13 +11,13 @@ workflow:
 
 dvc:
   targets:
-    - data/files/mobility.zarr.dvc
-    - data/processed/real_with_id.zarr.dvc
+    - data/files/mobility.zarr.zip.dvc
+    - data/processed/real_with_id_v2.zarr.zip.dvc
     - outputs/region_embeddings/region_embeddings.pt.dvc
 
 training:
   base_config: configs/production_only/train_epifor_mn5_full.yaml
-  experiment_name: synthetic-pretraining-control-reactive-n100-smoke
+  experiment_name: synthetic-pretraining-control-reactive-n400-smoke
   model_id: model
   max_batches: 10
   overrides:

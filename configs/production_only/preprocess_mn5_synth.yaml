@@ -8,12 +8,12 @@
 
 # All synthetic data comes from the single bundled Zarr store
 data_dir: "data/files"
-synthetic_path: "data/files/epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100.zarr.zip"
+synthetic_path: "data/files/epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400.zarr.zip"
 # Individual paths are not used when synthetic_path is set, but required by config
-cases_file: "data/files/epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100.zarr.zip"
-mobility_path: "data/files/epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100.zarr.zip"
-wastewater_file: "data/files/epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100.zarr.zip"
-population_file: "data/files/epiforecaster_sirhd_v1_zarr_a97c812_reactive_n100.zarr.zip"
+cases_file: "data/files/epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400.zarr.zip"
+mobility_path: "data/files/epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400.zarr.zip"
+wastewater_file: "data/files/epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400.zarr.zip"
+population_file: "data/files/epiforecaster_sirhd_v1_zarr_5a2262d_reactive_n400.zarr.zip"
 region_metadata_file: "data/files/edar_muni_edges.nc"
 
 # Hospitalizations and deaths come from the same Zarr bundle when synthetic_path
