@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import torch.nn as nn
 
@@ -298,3 +302,151 @@ class GradNormController(nn.Module):
             "ema_losses": smooth_losses,
             "ema_grad_norms": smooth_grad_norms,
         }
+
+
+ForwardComponents = Callable[[], tuple[dict[str, Any], dict[str, torch.Tensor]]]
+
+
+class GradNormWeighting:
+    """Adaptive observation weighting of one training.
+
+    It owns the GradNorm controller, its optimizer and the weights that the
+    training step reads. ``update`` runs the eager sidecar update on the steps
+    the controller asks for; it calls ``forward`` only on those steps.
+    """
+
+    def __init__(self, joint_config: Any, device: torch.device) -> None:
+        self.device = device
+        self.probe = joint_config.gradnorm_probe
+        self.controller = GradNormController(
+            alpha=joint_config.gradnorm_alpha,
+            obs_weight_sum=joint_config.gradnorm_obs_weight_sum,
+            min_weight=joint_config.gradnorm_min_weight,
+            warmup_steps=joint_config.gradnorm_warmup_steps,
+            update_every=joint_config.gradnorm_update_every,
+            ema_decay=joint_config.gradnorm_ema_decay,
+            probe=joint_config.gradnorm_probe,
+        ).to(device)
+        self.optimizer = torch.optim.Adam(
+            self.controller.parameters(),
+            lr=joint_config.gradnorm_weight_lr,
+        )
+        self.weights = self.controller.weights().detach()
+        self.last_active_mask = torch.ones(
+            len(GradNormController.task_names), device=device, dtype=torch.bool
+        )
+
+    def update(
+        self, step: int, forward: ForwardComponents, model: nn.Module
+    ) -> dict[str, torch.Tensor]:
+        """Run the sidecar update when due and return its log data."""
+        tasks = GradNormController.task_names
+        log_data: dict[str, torch.Tensor] = {}
+        for index, task in enumerate(tasks):
+            log_data[f"gradnorm_w_{task}"] = self.weights[index]
+            log_data[f"gradnorm_active_{task}"] = self.last_active_mask[index].float()
+
+        if step % self.controller.update_every != 0:
+            return log_data
+
+        started_at = time.time()
+        model_outputs, components = forward()
+        obs_losses = torch.stack([components[task].float() for task in tasks])
+        active_mask = components["obs_active_mask"].to(
+            device=obs_losses.device, dtype=torch.bool
+        )
+        self.last_active_mask = active_mask.detach()
+        self.controller.maybe_init_l0(obs_losses, step=step, active_mask=active_mask)
+        # Keep the weights current even before warmup activates the loss.
+        self.weights = self.controller.weights().detach()
+
+        if (
+            not active_mask.any().item()
+            or not self.controller.l0_initialized[active_mask].all().item()
+        ):
+            self._mark_complete(log_data, started_at)
+            return log_data
+
+        if self.probe != "obs_context":
+            raise ValueError(f"Unsupported gradnorm probe: {self.probe!r}")
+        self.optimizer.zero_grad(set_to_none=True)
+        terms = self.controller.compute_gradnorm_terms(
+            obs_losses,
+            probe=model_outputs["obs_context"],
+            active_mask=active_mask,
+        )
+        terms["gradnorm_loss"].backward()
+        self.optimizer.step()
+
+        self.weights = self.controller.weights().detach()
+        model.zero_grad(set_to_none=True)
+        for index, task in enumerate(tasks):
+            log_data[f"gradnorm_w_{task}"] = self.weights[index]
+            log_data[f"gradnorm_active_{task}"] = active_mask[index].float()
+            log_data[f"gradnorm_task_loss_{task}"] = obs_losses[index].detach()
+            log_data[f"gradnorm_task_norm_{task}"] = terms["grad_norms"][index].detach()
+            log_data[f"gradnorm_target_norm_{task}"] = terms["target_grad_norms"][
+                index
+            ].detach()
+            log_data[f"gradnorm_rate_{task}"] = terms["rates"][index].detach()
+        self._mark_complete(log_data, started_at, terms["gradnorm_loss"])
+        return log_data
+
+    def _mark_complete(
+        self,
+        log_data: dict[str, torch.Tensor],
+        started_at: float,
+        gradnorm_loss: torch.Tensor | None = None,
+    ) -> None:
+        log_data["gradnorm_sidecar_ran"] = torch.tensor(1.0, device=self.device)
+        if gradnorm_loss is not None:
+            log_data["gradnorm_L_grad"] = gradnorm_loss.detach()
+        log_data["time_gradnorm_sidecar_s"] = torch.tensor(
+            time.time() - started_at, device=self.device
+        )
+
+    def status_line(self, log_data: dict[str, torch.Tensor]) -> str:
+        """A short controller summary for a step whose sidecar ran, else ''."""
+        ran = log_data.get("gradnorm_sidecar_ran")
+        if ran is None or not ran.detach().item() > 0.5:
+            return ""
+        active = [
+            index
+            for index, is_active in enumerate(
+                self.last_active_mask.detach().to(dtype=torch.bool).cpu().tolist()
+            )
+            if is_active
+        ]
+        if not active:
+            return ""
+        tasks = GradNormController.task_names
+        weights = [
+            float(log_data.get(f"gradnorm_w_{task}", self.weights[index]))
+            for index, task in enumerate(tasks)
+        ]
+        active_weights = [weights[index] for index in active]
+        max_weight = max(active_weights)
+        spread = max_weight / max(min(active_weights), 1.0e-12)
+        dominant = tasks[active[active_weights.index(max_weight)]]
+        gradnorm_loss = float(log_data.get("gradnorm_L_grad", 0.0))
+        return (
+            f"GN sidecar={int(round(float(ran)))} "
+            f"Lg={gradnorm_loss:.3g} dom={dominant} spread={spread:.2f} "
+            f"w=[ww:{weights[0]:.3f},hosp:{weights[1]:.3f},"
+            f"cases:{weights[2]:.3f},deaths:{weights[3]:.3f}]"
+        )
+
+    def checkpoint_fields(self) -> dict[str, Any]:
+        return {
+            "gradnorm_controller_state_dict": self.controller.state_dict(),
+            "gradnorm_optimizer_state_dict": self.optimizer.state_dict(),
+        }
+
+    def restore(self, checkpoint: dict[str, Any]) -> None:
+        if "gradnorm_controller_state_dict" in checkpoint:
+            self.controller.load_state_dict(
+                checkpoint["gradnorm_controller_state_dict"]
+            )
+            self.weights = self.controller.weights().detach()
+        if "gradnorm_optimizer_state_dict" in checkpoint:
+            self.optimizer.load_state_dict(checkpoint["gradnorm_optimizer_state_dict"])

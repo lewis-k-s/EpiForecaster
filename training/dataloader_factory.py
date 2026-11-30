@@ -250,3 +250,46 @@ def should_prestart_dataloader_workers(
     if device_hint != "cuda":
         return False
     return True
+
+
+def prestart_workers(
+    loaders: tuple[DataLoader | None, ...],
+    guard: AbstractContextManager[Any] | None = None,
+) -> None:
+    """Start loader workers before CUDA is initialized.
+
+    Forked workers then inherit preloaded mobility tensors without a copy. One
+    guard spans all forks, so the first loader's epoch plan cannot start
+    background builds before the last loader has forked its workers.
+    """
+    with guard if guard is not None else nullcontext():
+        for loader in loaders:
+            if loader is not None and loader.num_workers > 0:
+                iter(loader)
+
+
+def shutdown_iterator(loader: DataLoader | None) -> None:
+    """Shut down a loader's live iterator and its workers.
+
+    Call it between phases, so that worker lifetimes do not overlap and the
+    Zarr file handles that workers hold are released.
+    """
+    iterator = getattr(loader, "_iterator", None)
+    if loader is not None and iterator is not None:
+        iterator._shutdown_workers()
+        loader._iterator = None  # type: ignore[attr-defined]
+
+
+def close_loader(name: str, loader: DataLoader) -> None:
+    """Shut down a loader's iterator, then end any worker that remains."""
+    shutdown_iterator(loader)
+    workers = getattr(loader, "_workers", None)
+    if not workers:
+        return
+    logger.debug("Cleaning up %s loader (%d workers)...", name, len(workers))
+    for worker in workers:
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(timeout=5.0)
+            if worker.is_alive():
+                logger.warning("Worker %s did not shut down gracefully", worker)

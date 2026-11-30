@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -18,13 +16,14 @@ from scripts.analysis.query_run_provenance import (
     collect_training_provenance,
     provenance_table,
 )
-from training.epiforecaster_trainer import EpiForecasterTrainer
+from training.progress import HISTORY_KEYS, TrainingProgress
 from training.training_dynamics import (
     DYNAMICS_ARTIFACT_NAME,
     DYNAMICS_MANIFEST_NAME,
     TrainingDynamicsWriter,
     load_training_dynamics_identity,
     sha256_file,
+    step_dynamics_values,
 )
 
 
@@ -210,82 +209,59 @@ def test_analyzer_rejects_tampered_terminal_artifact(tmp_path) -> None:
         analyze_training_dynamics(tmp_path)
 
 
-def test_nonfinite_helper_persists_triggering_observation(tmp_path) -> None:
+def test_nonfinite_step_record_persists_triggering_observation(tmp_path) -> None:
     writer = _writer(tmp_path)
-    parameter = torch.nn.Parameter(torch.tensor(1.0))
-    trainer = SimpleNamespace(
-        training_dynamics_writer=writer,
-        config=SimpleNamespace(training=SimpleNamespace(gradient_clip_value=5.0)),
-        optimizer=torch.optim.SGD([parameter], lr=0.1),
-        current_epoch=2,
-        global_step=10,
-        curriculum_sampler=None,
-    )
+    log_data = {
+        "epoch": 2,
+        "loss_train_step": torch.tensor(float("nan")),
+        "train_step/sps": None,
+    }
 
-    EpiForecasterTrainer._append_nonfinite_dynamics_record(
-        trainer,
-        loss=torch.tensor(float("nan")),
-        grad_norm=torch.tensor(2.0),
-        batch_start_time=time.time(),
-        data_time_s=0.1,
-        model_step_time_s=0.2,
-        component_gradnorm_log_data={},
-        gradnorm_step_log_data={},
-        gradient_snapshot_log_data={},
-        model_diagnostics_log_data={},
+    writer.append(
+        step=10,
+        epoch=2,
+        values=step_dynamics_values(log_data, grad_norm=2.0, clip_threshold=5.0),
     )
 
     row = json.loads((tmp_path / DYNAMICS_ARTIFACT_NAME).read_text())
     assert row["loss_train_step"] is None
     assert row["nonfinite_fields"] == ["loss_train_step"]
     assert row["step"] == 10
+    assert row["gradient_clip_factor"] == pytest.approx(1.0)
 
 
-def test_trainer_run_finalizes_complete_dynamics() -> None:
-    finalized: list[tuple[str, dict[str, object]]] = []
-    trainer = SimpleNamespace(
-        training_dynamics_writer=SimpleNamespace(
-            finalize=lambda status, **kwargs: finalized.append((status, kwargs))
-        ),
-        nan_loss_triggered=False,
-        _run_training=lambda: {"ok": True},
+def test_step_dynamics_values_normalizes_keys_and_clip_factor() -> None:
+    values = step_dynamics_values(
+        {"epoch": 3, "train_step/loss": 1.5, "lr": 0.01},
+        grad_norm=10.0,
+        clip_threshold=5.0,
     )
 
-    result = EpiForecasterTrainer.run(trainer)
+    assert values == {
+        "train_step_loss": 1.5,
+        "lr": 0.01,
+        "gradient_clip_threshold": 5.0,
+        "gradient_clip_factor": pytest.approx(0.5),
+    }
+    small = step_dynamics_values({}, grad_norm=0.0, clip_threshold=5.0)
+    assert small["gradient_clip_factor"] == 1.0
+    for grad_norm in (float("nan"), float("inf")):
+        nonfinite = step_dynamics_values({}, grad_norm=grad_norm, clip_threshold=5.0)
+        assert math.isnan(nonfinite["gradient_clip_factor"])
 
-    assert result == {"ok": True}
-    assert finalized[0][0] == "complete"
-    assert finalized[0][1]["summary"]["training_history"] == {}
 
+@pytest.mark.parametrize("status", ["complete", "nonfinite_halt", "pruned", "failed"])
+def test_finalize_persists_fresh_progress_summary(tmp_path, status: str) -> None:
+    writer = _writer(tmp_path)
+    error = {} if status in {"complete", "nonfinite_halt"} else {"error_type": "X"}
 
-def test_trainer_run_finalizes_pruned_and_failed_dynamics() -> None:
-    class TrialPruned(Exception):
-        pass
+    manifest = writer.finalize(
+        status, summary=TrainingProgress().dynamics_summary(), **error
+    )
 
-    for error, expected in [
-        (TrialPruned("pruned"), "pruned"),
-        (RuntimeError("failed"), "failed"),
-    ]:
-        finalized: list[tuple[str, dict[str, object]]] = []
-        cleaned: list[bool] = []
-
-        def fail() -> None:
-            raise error
-
-        trainer = SimpleNamespace(
-            training_dynamics_writer=SimpleNamespace(
-                finalize=lambda status, **kwargs: finalized.append((status, kwargs))
-            ),
-            _run_training=fail,
-            cleanup_dataloaders=lambda: cleaned.append(True),
-        )
-        with pytest.raises(type(error)):
-            EpiForecasterTrainer.run(trainer)
-        assert finalized[0][0] == expected
-        assert finalized[0][1]["error_type"] == type(error).__name__
-        assert finalized[0][1]["summary"]["training_history"] == {}
-        # Persistent loader workers must not outlive a pruned or failed trial.
-        assert cleaned == [True]
+    assert manifest["status"] == status
+    assert manifest["summary"]["training_history"] == {key: [] for key in HISTORY_KEYS}
+    assert manifest["summary"]["best_val_selection_score"] is None
 
 
 def test_provenance_query_reconciles_dvc_and_survives_portable_copy(

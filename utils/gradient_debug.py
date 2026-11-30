@@ -19,15 +19,17 @@ Usage:
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
 
 from utils.log_keys import (
+    OBSERVATION_HEADS,
     build_grad_snapshot_head_key,
     infer_observation_head_from_name,
 )
@@ -116,6 +118,7 @@ class GradientDebugger:
         self.exploding_threshold = float(exploding_threshold)
         self.snapshot_top_k = int(snapshot_top_k)
         self.logger = logger_instance or logger
+        self._coverage_counts: defaultdict[str, int] = defaultdict(int)
 
         if self.vanishing_threshold < 0:
             raise ValueError(
@@ -124,13 +127,10 @@ class GradientDebugger:
             )
         if self.exploding_threshold <= 0:
             raise ValueError(
-                "exploding_threshold must be positive, got "
-                f"{self.exploding_threshold}"
+                f"exploding_threshold must be positive, got {self.exploding_threshold}"
             )
         if self.snapshot_top_k < 1:
-            raise ValueError(
-                f"snapshot_top_k must be >= 1, got {self.snapshot_top_k}"
-            )
+            raise ValueError(f"snapshot_top_k must be >= 1, got {self.snapshot_top_k}")
 
         if self.enabled and self.log_dir:
             self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -392,6 +392,71 @@ class GradientDebugger:
 
         return head_health
 
+    def capture_periodic_snapshot(
+        self,
+        model: nn.Module,
+        *,
+        loss: torch.Tensor,
+        step_info: dict[str, int],
+        observation_supervision: Mapping[str, Mapping[str, object]],
+    ) -> dict[str, float | int]:
+        """Capture one periodic snapshot with per-head supervision and coverage.
+
+        ``observation_supervision`` is the criterion's per-head supervision of
+        the snapshot batch. The snapshot counts toward the cumulative head
+        coverage, is saved when a log directory is set, and is logged. Returns
+        the snapshot's log data.
+        """
+        head_supervision = summarize_head_supervision(observation_supervision)
+        snapshot = self.capture_snapshot(
+            model,
+            loss=loss,
+            step_info=step_info,
+            head_supervision=head_supervision,
+        )
+        snapshot.head_coverage = self._record_head_coverage(head_supervision, snapshot)
+        self.refresh_snapshot_summary(snapshot)
+        log_data = self.build_snapshot_log_data(snapshot)
+        if self.log_dir is not None:
+            self.save_report(snapshot)
+        self.logger.info(self.format_snapshot_status(snapshot))
+        return log_data
+
+    def _record_head_coverage(
+        self,
+        head_supervision: dict[str, dict[str, float | int | bool]],
+        snapshot: GradientSnapshot,
+    ) -> dict[str, dict[str, float | int]]:
+        """Track cumulative head coverage and zero-gradient rates."""
+        counts = self._coverage_counts
+        counts["snapshots"] += 1
+        total = counts["snapshots"]
+        for head, supervision in head_supervision.items():
+            health = snapshot.head_gradient_health.get(head, {})
+            if bool(supervision["active"]):
+                counts[f"{head}_active"] += 1
+                if bool(health.get("unexpected_zero", False)):
+                    counts[f"{head}_active_zero"] += 1
+            else:
+                counts[f"{head}_inactive"] += 1
+                if bool(health.get("expected_zero", False)):
+                    counts[f"{head}_inactive_zero"] += 1
+
+        coverage: dict[str, dict[str, float | int]] = {}
+        for head in head_supervision:
+            active = counts[f"{head}_active"]
+            inactive = counts[f"{head}_inactive"]
+            coverage[head] = {
+                "snapshots_seen": total,
+                "active_snapshots": active,
+                "inactive_snapshots": inactive,
+                "pass_rate": active / max(1, total),
+                "zero_when_active_rate": counts[f"{head}_active_zero"] / max(1, active),
+                "zero_when_inactive_rate": counts[f"{head}_inactive_zero"]
+                / max(1, inactive),
+            }
+        return coverage
+
     def build_snapshot_log_data(
         self, snapshot: GradientSnapshot
     ) -> dict[str, float | int]:
@@ -451,15 +516,11 @@ class GradientDebugger:
             log_data[build_grad_snapshot_head_key(head, "pass_rate")] = float(
                 coverage.get("pass_rate", 0.0)
             )
-            log_data[
-                build_grad_snapshot_head_key(head, "zero_when_active_rate")
-            ] = float(
-                coverage.get("zero_when_active_rate", 0.0)
+            log_data[build_grad_snapshot_head_key(head, "zero_when_active_rate")] = (
+                float(coverage.get("zero_when_active_rate", 0.0))
             )
-            log_data[
-                build_grad_snapshot_head_key(head, "zero_when_inactive_rate")
-            ] = float(
-                coverage.get("zero_when_inactive_rate", 0.0)
+            log_data[build_grad_snapshot_head_key(head, "zero_when_inactive_rate")] = (
+                float(coverage.get("zero_when_inactive_rate", 0.0))
             )
         return log_data
 
@@ -623,3 +684,27 @@ def has_non_finite_gradients(model: nn.Module) -> bool:
         if param.grad is not None and not torch.isfinite(param.grad).all():
             return True
     return False
+
+
+def summarize_head_supervision(
+    observation_supervision: Mapping[str, Mapping[str, object]],
+) -> dict[str, dict[str, float | int | bool]]:
+    """Summarize per-head supervision density for a snapshot batch."""
+    summary: dict[str, dict[str, float | int | bool]] = {}
+    for head in OBSERVATION_HEADS:
+        supervision = observation_supervision[head]
+        weights = supervision["weights"]
+        if weights is None:
+            valid_points = 0
+            valid_series = 0
+        else:
+            weights_tensor = cast(torch.Tensor, weights).float()
+            valid_points = int((weights_tensor > 0).sum().item())
+            valid_series = int((weights_tensor.sum(dim=1) > 0).sum().item())
+        summary[head] = {
+            "active": bool(cast(torch.Tensor, supervision["active"]).item()),
+            "n_eff": float(cast(torch.Tensor, supervision["n_eff"]).item()),
+            "valid_points": valid_points,
+            "valid_series": valid_series,
+        }
+    return summary
