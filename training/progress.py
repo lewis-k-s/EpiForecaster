@@ -18,6 +18,7 @@ from evaluation.selection_scores import (
     _SELECTION_METRIC_NAME,
     compute_validation_selection_score,
 )
+from utils.targets import TARGET_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,7 @@ PER_SERIES_METRIC_KEYS = tuple(
         ("wis", "_log1p_per_100k"),
         ("r2", "_log1p_per_100k"),
     )
-    for head in ("ww", "hosp", "cases", "deaths")
+    for head in TARGET_NAMES
 )
 
 HISTORY_KEYS = (

@@ -10,11 +10,11 @@ from evaluation.eval_loop import _add_region_set_metrics
 from evaluation.losses import JointInferenceLoss
 from evaluation.metrics import TorchDistributionMetricAccumulator
 from evaluation.target_scoring import (
-    CANONICAL_TARGET_NAMES,
     TargetForecast,
     TargetScorer,
     region_set_members,
 )
+from utils.targets import EVALUATION_TARGETS
 
 pytestmark = pytest.mark.epiforecaster
 
@@ -54,7 +54,7 @@ def _region_set_scores(
 ) -> dict:
     """Score every target with the same tensors and merge their region sets."""
     region_set_metrics: dict[str, dict] = {name: {} for name in members}
-    for head in CANONICAL_TARGET_NAMES:
+    for head in (target.name for target in EVALUATION_TARGETS):
         scorer = TargetScorer(
             head,
             criterion=JointInferenceLoss(),

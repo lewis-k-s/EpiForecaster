@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import torch
 
-from utils.log_keys import (
-    OBSERVATION_HEADS,
-    build_gradnorm_obs_key,
-    infer_observation_head_from_name,
-)
+from utils.log_keys import build_gradnorm_obs_key, infer_observation_head_from_name
+from utils.targets import TARGET_NAMES
 
 
 def should_log_gradnorm_components(step: int, frequency: int) -> bool:
@@ -29,9 +26,7 @@ def compute_gradient_norms_and_clip(
     should_log = should_log_gradnorm_components(step, frequency)
 
     gnn_sq_sum = torch.tensor(0.0, device=device)
-    head_sq_sums = {
-        head: torch.tensor(0.0, device=device) for head in OBSERVATION_HEADS
-    }
+    head_sq_sums = {head: torch.tensor(0.0, device=device) for head in TARGET_NAMES}
     sird_sq_sum = torch.tensor(0.0, device=device)
     encoder_sq_sum = torch.tensor(0.0, device=device)
     other_sq_sum = torch.tensor(0.0, device=device)
@@ -112,7 +107,7 @@ def group_parameters_by_component(
         "sird": [],
         "backbone": [],
         "other": [],
-        **{f"observation_head_{head}": [] for head in OBSERVATION_HEADS},
+        **{f"observation_head_{head}": [] for head in TARGET_NAMES},
     }
     probe_names: list[str] = []
     for name, param in model.named_parameters():

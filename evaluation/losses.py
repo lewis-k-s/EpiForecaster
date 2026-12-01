@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -21,6 +22,7 @@ from models.configs import (
     ObservationHeadConfig,
 )
 from utils.device import sync_to_device
+from utils.targets import TARGET_NAMES, TARGETS, TARGETS_BY_NAME
 from utils.training_utils import drop_nowcast
 
 if TYPE_CHECKING:
@@ -63,25 +65,27 @@ def get_loss_from_config(
             "a non-negative objective such as 'crps'."
         )
 
-    zero_min_obs = {
-        "cases": 0,
-        "hospitalizations": 0,
-        "deaths": 0,
-        "wastewater": 0,
-    }
-    min_history_obs = zero_min_obs
-    min_horizon_obs = zero_min_obs
+    min_history_obs: dict[str, int] | None = None
+    min_horizon_obs: dict[str, int] | None = None
     if (
         data_config is not None
         and input_window_length is not None
         and forecast_horizon is not None
     ):
-        min_history_obs = data_config.resolve_min_history_observed_map(
+        history_counts = data_config.resolve_min_history_observed_map(
             input_window_length=int(input_window_length)
         )
-        min_horizon_obs = data_config.resolve_min_horizon_observed_map(
+        horizon_counts = data_config.resolve_min_horizon_observed_map(
             forecast_horizon=int(forecast_horizon)
         )
+        min_history_obs = {t.name: history_counts[t.canonical_name] for t in TARGETS}
+        min_horizon_obs = {t.name: horizon_counts[t.canonical_name] for t in TARGETS}
+    disabled_flags = (
+        joint_cfg.disable_ww,
+        joint_cfg.disable_hosp,
+        joint_cfg.disable_cases,
+        joint_cfg.disable_deaths,
+    )
 
     return JointInferenceLoss(
         observation_loss=joint_cfg.observation_loss,
@@ -100,22 +104,17 @@ def get_loss_from_config(
         history_reconstruction_weight=joint_cfg.history_reconstruction_weight,
         residual_penalty_weight=joint_cfg.residual_penalty_weight,
         beta_smoothness_weight=joint_cfg.beta_smoothness_weight,
-        disable_ww=joint_cfg.disable_ww,
-        disable_hosp=joint_cfg.disable_hosp,
-        disable_cases=joint_cfg.disable_cases,
-        disable_deaths=joint_cfg.disable_deaths,
+        disabled_targets=[
+            name
+            for name, disabled in zip(TARGET_NAMES, disabled_flags, strict=True)
+            if disabled
+        ],
         mask_input_ww=joint_cfg.mask_input_ww,
         mask_input_hosp=joint_cfg.mask_input_hosp,
         mask_input_cases=joint_cfg.mask_input_cases,
         mask_input_deaths=joint_cfg.mask_input_deaths,
-        ww_min_history_observed=min_history_obs["wastewater"],
-        hosp_min_history_observed=min_history_obs["hospitalizations"],
-        cases_min_history_observed=min_history_obs["cases"],
-        deaths_min_history_observed=min_history_obs["deaths"],
-        ww_min_observed=min_horizon_obs["wastewater"],
-        hosp_min_observed=min_horizon_obs["hospitalizations"],
-        cases_min_observed=min_horizon_obs["cases"],
-        deaths_min_observed=min_horizon_obs["deaths"],
+        min_history_observed=min_history_obs,
+        min_horizon_observed=min_horizon_obs,
     )
 
 
@@ -127,49 +126,6 @@ class JointInferenceLoss(nn.Module):
     latent SIR states and observation predictions rather than direct forecasts.
     """
 
-    _OBS_HEADS = ("ww", "hosp", "cases", "deaths")
-    _HEAD_TARGET_KEY = {
-        "ww": "ww",
-        "hosp": "hosp",
-        "cases": "cases",
-        "deaths": "deaths",
-    }
-    _HEAD_MASK_KEY = {
-        "ww": "ww_mask",
-        "hosp": "hosp_mask",
-        "cases": "cases_mask",
-        "deaths": "deaths_mask",
-    }
-    _HEAD_DISABLE_ATTR = {
-        "ww": "disable_ww",
-        "hosp": "disable_hosp",
-        "cases": "disable_cases",
-        "deaths": "disable_deaths",
-    }
-    _HEAD_MIN_OBS_ATTR = {
-        "ww": "ww_min_observed",
-        "hosp": "hosp_min_observed",
-        "cases": "cases_min_observed",
-        "deaths": "deaths_min_observed",
-    }
-    _HEAD_MIN_HISTORY_OBS_ATTR = {
-        "ww": "ww_min_history_observed",
-        "hosp": "hosp_min_history_observed",
-        "cases": "cases_min_history_observed",
-        "deaths": "deaths_min_history_observed",
-    }
-    _HEAD_PRED_KEY = {
-        "ww": "pred_ww",
-        "hosp": "pred_hosp",
-        "cases": "pred_cases",
-        "deaths": "pred_deaths",
-    }
-    _HEAD_HAS_NOWCAST = {
-        "ww": True,
-        "hosp": True,
-        "cases": True,
-        "deaths": False,
-    }
     _LATENT_COMPONENTS = (
         ("latent_s", "s", "S_trajectory", "S_target"),
         ("latent_i", "i", "I_trajectory", "I_target"),
@@ -200,10 +156,7 @@ class JointInferenceLoss(nn.Module):
         latent_asinh_scale_fraction: float = 1.0,
         latent_require_complete_targets: bool = False,
         sir_residual_clip: float | None = None,
-        disable_ww: bool = False,
-        disable_hosp: bool = False,
-        disable_cases: bool = False,
-        disable_deaths: bool = False,
+        disabled_targets: Collection[str] = (),
         mask_input_ww: bool = False,
         mask_input_hosp: bool = False,
         mask_input_cases: bool = False,
@@ -211,14 +164,8 @@ class JointInferenceLoss(nn.Module):
         history_reconstruction_weight: float = 0.0,
         residual_penalty_weight: float = 0.0,
         beta_smoothness_weight: float = 0.0,
-        ww_min_history_observed: int = 0,
-        hosp_min_history_observed: int = 0,
-        cases_min_history_observed: int = 0,
-        deaths_min_history_observed: int = 0,
-        ww_min_observed: int = 0,
-        hosp_min_observed: int = 0,
-        cases_min_observed: int = 0,
-        deaths_min_observed: int = 0,
+        min_history_observed: Mapping[str, int] | None = None,
+        min_horizon_observed: Mapping[str, int] | None = None,
     ):
         super().__init__()
         self.observation_loss = observation_loss.lower()
@@ -256,22 +203,27 @@ class JointInferenceLoss(nn.Module):
             else {name: float(value) for name, value in latent_scales.items()}
         )
         self.latent_asinh_scale_fraction = float(latent_asinh_scale_fraction)
-        self.disable_ww = bool(disable_ww)
-        self.disable_hosp = bool(disable_hosp)
-        self.disable_cases = bool(disable_cases)
-        self.disable_deaths = bool(disable_deaths)
+        for label, names in (
+            ("disabled_targets", disabled_targets),
+            ("min_history_observed", min_history_observed or {}),
+            ("min_horizon_observed", min_horizon_observed or {}),
+        ):
+            unknown = sorted(set(names) - set(TARGET_NAMES))
+            if unknown:
+                raise ValueError(f"{label} has unknown targets {unknown}")
+        self.disabled_targets = frozenset(disabled_targets)
+        self.min_history_observed = {
+            name: int((min_history_observed or {}).get(name, 0))
+            for name in TARGET_NAMES
+        }
+        self.min_horizon_observed = {
+            name: int((min_horizon_observed or {}).get(name, 0))
+            for name in TARGET_NAMES
+        }
         self.mask_input_ww = bool(mask_input_ww)
         self.mask_input_hosp = bool(mask_input_hosp)
         self.mask_input_cases = bool(mask_input_cases)
         self.mask_input_deaths = bool(mask_input_deaths)
-        self.ww_min_history_observed = int(ww_min_history_observed)
-        self.hosp_min_history_observed = int(hosp_min_history_observed)
-        self.cases_min_history_observed = int(cases_min_history_observed)
-        self.deaths_min_history_observed = int(deaths_min_history_observed)
-        self.ww_min_observed = int(ww_min_observed)
-        self.hosp_min_observed = int(hosp_min_observed)
-        self.cases_min_observed = int(cases_min_observed)
-        self.deaths_min_observed = int(deaths_min_observed)
         if self.obs_weight_sum <= 0:
             raise ValueError(
                 f"obs_weight_sum must be positive, got {self.obs_weight_sum}"
@@ -394,14 +346,7 @@ class JointInferenceLoss(nn.Module):
         obs_weights: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compose total loss from raw components with fixed or provided obs weights."""
-        obs_losses = torch.stack(
-            [
-                components["ww"].float(),
-                components["hosp"].float(),
-                components["cases"].float(),
-                components["deaths"].float(),
-            ]
-        )
+        obs_losses = torch.stack([components[name].float() for name in TARGET_NAMES])
 
         if obs_weights is None:
             obs_weights = self.fixed_obs_weights(
@@ -432,10 +377,10 @@ class JointInferenceLoss(nn.Module):
             "obs_weights": obs_weights,
             "obs_total": obs_total,
             "total": total,
-            "ww_weighted": obs_weighted[0],
-            "hosp_weighted": obs_weighted[1],
-            "cases_weighted": obs_weighted[2],
-            "deaths_weighted": obs_weighted[3],
+            **{
+                f"{name}_weighted": obs_weighted[index]
+                for index, name in enumerate(TARGET_NAMES)
+            },
             "sird_supervision_weighted": sird_supervision_weighted,
             "regularization_weighted": regularization_weighted,
         }
@@ -676,15 +621,14 @@ class JointInferenceLoss(nn.Module):
         point_loss = torch.where(active, point_loss, torch.zeros_like(point_loss))
         return (point_loss * weights_f32).sum() / weights_f32.sum().clamp_min(1e-8)
 
-    @classmethod
+    @staticmethod
     def _align_head_tensor(
-        cls,
         tensor: torch.Tensor,
         *,
         head_name: str,
         horizon: int,
     ) -> torch.Tensor:
-        if cls._HEAD_HAS_NOWCAST[head_name]:
+        if TARGETS_BY_NAME[head_name].has_nowcast:
             return drop_nowcast(tensor, horizon)
         return tensor
 
@@ -696,7 +640,7 @@ class JointInferenceLoss(nn.Module):
         horizon: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Forecast-aligned location and scale of the distribution the loss scores."""
-        pred_key = self._HEAD_PRED_KEY[head_name]
+        pred_key = TARGETS_BY_NAME[head_name].prediction_key
         loc = model_outputs.get(f"dist_{head_name}_loc", model_outputs[pred_key])
         scale = model_outputs.get(f"dist_{head_name}_scale")
         loc = self._align_head_tensor(loc, head_name=head_name, horizon=horizon)
@@ -788,11 +732,10 @@ class JointInferenceLoss(nn.Module):
         zero = torch.tensor(0.0, device=device)
         inactive = torch.tensor(False, device=device, dtype=torch.bool)
 
-        for head_name in self._OBS_HEADS:
-            target_key = self._HEAD_TARGET_KEY[head_name]
-            disable_attr = self._HEAD_DISABLE_ATTR[head_name]
-            target = targets.get(target_key)
-            if bool(getattr(self, disable_attr)) or target is None:
+        for observation_target in TARGETS:
+            head_name = observation_target.name
+            target = targets.get(head_name)
+            if head_name in self.disabled_targets or target is None:
                 out[head_name] = {
                     "target": None,
                     "weights": None,
@@ -802,17 +745,14 @@ class JointInferenceLoss(nn.Module):
                 }
                 continue
 
-            mask_key = self._HEAD_MASK_KEY[head_name]
-            min_observed_attr = self._HEAD_MIN_OBS_ATTR[head_name]
-            min_history_observed_attr = self._HEAD_MIN_HISTORY_OBS_ATTR[head_name]
             out[head_name] = self._build_supervision_weights(
                 target=target,
-                observed_mask=targets.get(mask_key),
+                observed_mask=targets.get(observation_target.mask_key),
                 history_observed_mask=self._get_history_observed_mask(
                     batch_data, head_name
                 ),
-                min_history_observed=int(getattr(self, min_history_observed_attr)),
-                min_horizon_observed=int(getattr(self, min_observed_attr)),
+                min_history_observed=self.min_history_observed[head_name],
+                min_horizon_observed=self.min_horizon_observed[head_name],
                 device=device,
             )
 
@@ -827,12 +767,7 @@ class JointInferenceLoss(nn.Module):
             return None
         if head_name == "ww":
             return getattr(batch_data, "ww_hist_mask", None)
-
-        history = {
-            "hosp": getattr(batch_data, "hosp_hist", None),
-            "cases": getattr(batch_data, "cases_hist", None),
-            "deaths": getattr(batch_data, "deaths_hist", None),
-        }[head_name]
+        history = getattr(batch_data, TARGETS_BY_NAME[head_name].history_field, None)
         if history is None:
             return None
         return history[..., 1]
@@ -845,11 +780,7 @@ class JointInferenceLoss(nn.Module):
         """History values and observed mask of a head, [B, L] each."""
         if head_name == "ww":
             return batch_data.ww_hist, batch_data.ww_hist_mask
-        history = {
-            "hosp": batch_data.hosp_hist,
-            "cases": batch_data.cases_hist,
-            "deaths": batch_data.deaths_hist,
-        }[head_name]
+        history = getattr(batch_data, TARGETS_BY_NAME[head_name].history_field)
         return history[..., 0], history[..., 1]
 
     def _history_reconstruction_loss(
@@ -868,9 +799,9 @@ class JointInferenceLoss(nn.Module):
         active_heads = zero_anchor
         if batch_data is None:
             return total
-        for head_name in self._OBS_HEADS:
+        for head_name in TARGET_NAMES:
             mechanistic = model_outputs.get(f"mechanistic_history_{head_name}")
-            if mechanistic is None or getattr(self, self._HEAD_DISABLE_ATTR[head_name]):
+            if mechanistic is None or head_name in self.disabled_targets:
                 continue
             value, mask = self._get_history_observation(batch_data, head_name)
             steps = int(mechanistic.shape[1])
@@ -897,7 +828,7 @@ class JointInferenceLoss(nn.Module):
         forecast location over supervised points."""
         total = zero_anchor
         active_heads = zero_anchor
-        for head_name in self._OBS_HEADS:
+        for head_name in TARGET_NAMES:
             residual = model_outputs.get(f"residual_{head_name}")
             weights = obs_supervision[head_name]["weights"]
             if residual is None or weights is None:
@@ -981,10 +912,7 @@ class JointInferenceLoss(nn.Module):
             ).sum()
             * 0.0
         )
-        ww_loss = zero_anchor
-        hosp_loss = zero_anchor
-        cases_loss = zero_anchor
-        deaths_loss = zero_anchor
+        obs_losses = {name: zero_anchor for name in TARGET_NAMES}
         latent_losses = {
             component_name: zero_anchor
             for component_name, _task_name, _output_key, _target_key in self._LATENT_COMPONENTS
@@ -1002,61 +930,24 @@ class JointInferenceLoss(nn.Module):
             )
         obs_active_mask = torch.stack(
             [
-                cast(torch.Tensor, obs_supervision["ww"]["active"]),
-                cast(torch.Tensor, obs_supervision["hosp"]["active"]),
-                cast(torch.Tensor, obs_supervision["cases"]["active"]),
-                cast(torch.Tensor, obs_supervision["deaths"]["active"]),
+                cast(torch.Tensor, obs_supervision[name]["active"])
+                for name in TARGET_NAMES
             ]
         ).to(dtype=torch.bool)
-
-        ww_n_eff = cast(torch.Tensor, obs_supervision["ww"]["n_eff"]).float()
-        hosp_n_eff = cast(torch.Tensor, obs_supervision["hosp"]["n_eff"]).float()
-        cases_n_eff = cast(torch.Tensor, obs_supervision["cases"]["n_eff"]).float()
-        deaths_n_eff = cast(torch.Tensor, obs_supervision["deaths"]["n_eff"]).float()
-
-        ww_target = obs_supervision["ww"]["target"]
-        ww_weights = obs_supervision["ww"]["weights"]
-        if ww_target is not None and ww_weights is not None:
-            ww_base = self._compute_head_observation_loss(
-                model_outputs,
-                head_name="ww",
-                target=ww_target,
-                weights=ww_weights,
-            )
-            ww_loss = ww_base
-
-        hosp_target = obs_supervision["hosp"]["target"]
-        hosp_weights = obs_supervision["hosp"]["weights"]
-        if hosp_target is not None and hosp_weights is not None:
-            hosp_base = self._compute_head_observation_loss(
-                model_outputs,
-                head_name="hosp",
-                target=hosp_target,
-                weights=hosp_weights,
-            )
-            hosp_loss = hosp_base
-
-        cases_target = obs_supervision["cases"]["target"]
-        cases_weights = obs_supervision["cases"]["weights"]
-        if cases_target is not None and cases_weights is not None:
-            cases_base = self._compute_head_observation_loss(
-                model_outputs,
-                head_name="cases",
-                target=cases_target,
-                weights=cases_weights,
-            )
-            cases_loss = cases_base
-
-        deaths_target = obs_supervision["deaths"]["target"]
-        deaths_weights = obs_supervision["deaths"]["weights"]
-        if deaths_target is not None and deaths_weights is not None:
-            deaths_base = self._compute_head_observation_loss(
-                model_outputs,
-                head_name="deaths",
-                target=deaths_target,
-                weights=deaths_weights,
-            )
-            deaths_loss = deaths_base
+        obs_n_eff = {
+            f"{name}_n_eff": cast(torch.Tensor, obs_supervision[name]["n_eff"]).float()
+            for name in TARGET_NAMES
+        }
+        for name in TARGET_NAMES:
+            target = obs_supervision[name]["target"]
+            weights = obs_supervision[name]["weights"]
+            if target is not None and weights is not None:
+                obs_losses[name] = self._compute_head_observation_loss(
+                    model_outputs,
+                    head_name=name,
+                    target=target,
+                    weights=weights,
+                )
 
         if self.latent_total_weight > 0:
             missing_targets = [
@@ -1144,10 +1035,7 @@ class JointInferenceLoss(nn.Module):
             "beta_smoothness": self._beta_smoothness(model_outputs, zero_anchor),
         }
         components = {
-            "ww": ww_loss,
-            "hosp": hosp_loss,
-            "cases": cases_loss,
-            "deaths": deaths_loss,
+            **obs_losses,
             **latent_losses,
             **{f"{name}_raw": value for name, value in latent_raw_losses.items()},
             **{
@@ -1164,10 +1052,7 @@ class JointInferenceLoss(nn.Module):
         )
 
         return {
-            "ww": ww_loss,
-            "hosp": hosp_loss,
-            "cases": cases_loss,
-            "deaths": deaths_loss,
+            **obs_losses,
             **latent_losses,
             **{f"{name}_raw": value for name, value in latent_raw_losses.items()},
             **{
@@ -1178,15 +1063,9 @@ class JointInferenceLoss(nn.Module):
             "sird_supervision": sird_supervision_loss,
             **regularizers,
             "regularization_weighted": totals["regularization_weighted"],
-            "ww_weighted": totals["ww_weighted"],
-            "hosp_weighted": totals["hosp_weighted"],
-            "cases_weighted": totals["cases_weighted"],
-            "deaths_weighted": totals["deaths_weighted"],
+            **{f"{name}_weighted": totals[f"{name}_weighted"] for name in TARGET_NAMES},
             "sird_supervision_weighted": totals["sird_supervision_weighted"],
-            "ww_n_eff": ww_n_eff,
-            "hosp_n_eff": hosp_n_eff,
-            "cases_n_eff": cases_n_eff,
-            "deaths_n_eff": deaths_n_eff,
+            **obs_n_eff,
             "obs_weights": totals["obs_weights"],
             "obs_active_mask": obs_active_mask,
             "obs_total": totals["obs_total"],

@@ -124,14 +124,14 @@ def test_get_loss_from_config_resolves_history_and_horizon_thresholds() -> None:
         forecast_horizon=28,
     )
 
-    assert criterion.cases_min_history_observed == 30
-    assert criterion.hosp_min_history_observed == 5
-    assert criterion.deaths_min_history_observed == 30
-    assert criterion.ww_min_history_observed == 5
-    assert criterion.cases_min_observed == 14
-    assert criterion.hosp_min_observed == 2
-    assert criterion.deaths_min_observed == 14
-    assert criterion.ww_min_observed == 2
+    assert criterion.min_history_observed["cases"] == 30
+    assert criterion.min_history_observed["hosp"] == 5
+    assert criterion.min_history_observed["deaths"] == 30
+    assert criterion.min_history_observed["ww"] == 5
+    assert criterion.min_horizon_observed["cases"] == 14
+    assert criterion.min_horizon_observed["hosp"] == 2
+    assert criterion.min_horizon_observed["deaths"] == 14
+    assert criterion.min_horizon_observed["ww"] == 2
 
 
 def test_joint_inference_latent_loss_uses_dense_finite_targets():
@@ -598,10 +598,8 @@ def test_joint_inference_compute_components_train_matches_default() -> None:
 def test_joint_inference_obs_active_mask_respects_min_observed() -> None:
     loss_fn = JointInferenceLoss(
         latent_total_weight=0.0,
-        ww_min_observed=2,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        min_horizon_observed={"ww": 2},
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     model_outputs = {
         "pred_ww": torch.zeros(1, 3),
@@ -631,9 +629,7 @@ def test_joint_inference_n_eff_is_diagnostic_only() -> None:
     loss_fn = JointInferenceLoss(
         obs_weight_sum=1.0,
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     model_outputs = {
         # Includes nowcast at t=0; supervised horizon has 4 points of value 1.0
@@ -665,9 +661,7 @@ def test_joint_inference_observation_loss_means_over_observed_points() -> None:
     loss_fn = JointInferenceLoss(
         obs_weight_sum=1.0,
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     model_outputs = {
         "pred_ww": torch.tensor(
@@ -721,9 +715,7 @@ def test_joint_inference_observation_loss_type(
         observation_loss=observation_loss,
         obs_weight_sum=1.0,
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     model_outputs = {
         "pred_ww": torch.tensor([[0.0, 3.0, 1.0, 1.0]]),
@@ -754,9 +746,7 @@ def test_joint_inference_normal_nll_uses_distribution_params() -> None:
         observation_loss="nll",
         obs_weight_sum=1.0,
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     model_outputs = {
         "pred_ww": torch.full((1, 3), 100.0),
@@ -790,9 +780,7 @@ def test_joint_inference_censored_nll_scores_zero_as_probability_mass() -> None:
         censored=True,
         obs_weight_sum=1.0,
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     model_outputs = {
         "pred_ww": torch.full((1, 3), 100.0),
@@ -824,9 +812,7 @@ def test_joint_inference_normal_nll_preserves_negative_values_and_gradient() -> 
         observation_loss="nll",
         obs_weight_sum=1.0,
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     scale = torch.full((1, 2), 0.1, requires_grad=True)
     model_outputs = {
@@ -859,9 +845,7 @@ def test_joint_inference_normal_crps_uses_distribution_params() -> None:
         observation_loss="crps",
         obs_weight_sum=1.0,
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     model_outputs = {
         "pred_ww": torch.full((1, 2), 100.0),
@@ -891,9 +875,7 @@ def test_joint_inference_rmse_observation_loss_is_zero_for_exact_match() -> None
         observation_loss="rmse",
         obs_weight_sum=1.0,
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
+        disabled_targets=("hosp", "cases", "deaths"),
     )
     model_outputs = {
         "pred_ww": torch.tensor([[0.0, 2.0, 3.0]]),
@@ -920,7 +902,9 @@ def test_joint_inference_rmse_observation_loss_is_zero_for_exact_match() -> None
 
 
 def test_joint_inference_shared_supervision_matches_obs_active_mask() -> None:
-    loss_fn = JointInferenceLoss(latent_total_weight=0.0, hosp_min_observed=2)
+    loss_fn = JointInferenceLoss(
+        latent_total_weight=0.0, min_horizon_observed={"hosp": 2}
+    )
     model_outputs = {
         "pred_ww": torch.zeros(1, 3),
         "pred_hosp": torch.zeros(1, 3),
@@ -958,11 +942,9 @@ def test_joint_inference_shared_supervision_matches_obs_active_mask() -> None:
 def test_ww_supervision_requires_history_and_horizon_coverage() -> None:
     loss_fn = JointInferenceLoss(
         latent_total_weight=0.0,
-        disable_hosp=True,
-        disable_cases=True,
-        disable_deaths=True,
-        ww_min_history_observed=2,
-        ww_min_observed=2,
+        disabled_targets=("hosp", "cases", "deaths"),
+        min_history_observed={"ww": 2},
+        min_horizon_observed={"ww": 2},
     )
     targets = {
         "ww": torch.zeros(3, 3),

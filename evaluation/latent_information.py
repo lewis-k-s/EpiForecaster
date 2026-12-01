@@ -74,9 +74,11 @@ from collections.abc import Callable, Collection
 import torch
 import torch.nn.functional as F
 
+from utils.targets import EVALUATION_TARGETS
+
 LATENT_INFORMATION_PREFIX = "latent_info"
-LATENT_INFORMATION_HEADS = ("hosp", "ww", "cases", "deaths")
-STEP_DAYS = {"hosp": 7, "ww": 7, "cases": 1, "deaths": 1}
+LATENT_INFORMATION_HEADS = tuple(target.name for target in EVALUATION_TARGETS)
+STEP_DAYS = {target.name: target.cadence_days for target in EVALUATION_TARGETS}
 MAX_LAG_DAYS = {"hosp": 21, "ww": 21, "cases": 14, "deaths": 14}
 RESAMPLE_COUNT = 200
 MAX_RESAMPLE_WINDOWS = 20_000

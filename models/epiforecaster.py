@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch_geometric.data import Batch
 
 from utils.precision_policy import MODEL_PARAM_DTYPE
+from utils.targets import TARGETS, TARGETS_BY_NAME
 from .configs import (
     InitWeightsConfig,
     ModelVariant,
@@ -275,7 +276,7 @@ class EpiForecaster(nn.Module):
             residual_enabled="deaths" not in observation_heads.residual_disabled_heads,
             mechanistic_enabled="deaths"
             not in observation_heads.mechanistic_disabled_heads,
-            delta_forecasting=False,  # Do not anchor deaths since death_flow lacks t=0 nowcast
+            delta_forecasting=TARGETS_BY_NAME["deaths"].has_anchor,
             anchor_mode="disabled",
             kernel_mlp=observation_heads.kernel_mlp_deaths,
             distribution_scale_init=observation_heads.distribution_scale_init,
@@ -764,20 +765,14 @@ class EpiForecaster(nn.Module):
     def batch_targets(batch_data: EpiBatch) -> dict[str, torch.Tensor | None]:
         """Joint inference targets (WW, Hosp, Cases, Deaths) with per-target masks."""
         return {
-            "ww": batch_data.ww_target,
-            "hosp": batch_data.hosp_target,
-            "cases": batch_data.cases_target,
-            "deaths": batch_data.deaths_target,
+            **{t.name: getattr(batch_data, t.target_field) for t in TARGETS},
             "S_target": batch_data.S_target,
             "I_target": batch_data.I_target,
             "H_target": batch_data.H_target,
             "R_target": batch_data.R_target,
             "D_target": batch_data.D_target,
             "death_flow_target": batch_data.death_flow_target,
-            "ww_mask": batch_data.ww_target_mask,
-            "hosp_mask": batch_data.hosp_target_mask,
-            "cases_mask": batch_data.cases_target_mask,
-            "deaths_mask": batch_data.deaths_target_mask,
+            **{t.mask_key: getattr(batch_data, t.target_mask_field) for t in TARGETS},
         }
 
     def _process_mobility_sequence_pyg(

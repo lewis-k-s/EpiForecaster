@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from utils.targets import TARGETS_BY_NAME
+
 GRANULAR_SCHEMA_VERSION = "5"
 GRANULAR_KEY_COLUMNS = ["split", "target", "node_id", "window_start", "horizon"]
 GRANULAR_INTERVAL_LEVEL_NAMES = ("50", "80", "95")
@@ -65,13 +67,6 @@ GRANULAR_FIELDNAMES = [
     "interval_high_95",
     "covered_95",
 ]
-
-_TARGET_NAMES = {
-    "ww": "wastewater",
-    "hosp": "hospitalizations",
-    "cases": "cases",
-    "deaths": "deaths",
-}
 
 
 def _normalize_split_name(split_name: str) -> str:
@@ -190,7 +185,7 @@ def _granular_columns_from_batch(
     Rows are sample-major then horizon, as in the per-row export. Numeric
     columns are float64/int64/bool arrays; text columns are Python lists.
     """
-    canonical_target = _TARGET_NAMES[target_name]
+    canonical_target = TARGETS_BY_NAME[target_name].canonical_name
     pred = torch.nan_to_num(
         predictions.detach().float(), nan=0.0, posinf=0.0, neginf=0.0
     ).cpu()

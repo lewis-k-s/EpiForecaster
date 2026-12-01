@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from models.configs import JointLossConfig
+from utils.targets import TARGET_NAMES
 
 
 class GradNormController(nn.Module):
@@ -17,7 +18,7 @@ class GradNormController(nn.Module):
     statistics for stable periodic updates.
     """
 
-    task_names = ("ww", "hosp", "cases", "deaths")
+    task_names = TARGET_NAMES
 
     def __init__(
         self,
