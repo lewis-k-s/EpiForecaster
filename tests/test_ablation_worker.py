@@ -16,8 +16,16 @@ import yaml
 from scripts.hpo import ablation_worker as worker
 from scripts.hpo.campaign import (
     TRAINING_CONFIG_IDENTITY_VERSION,
+    AblationCampaign,
+    bind_pinned_init_checkpoints,
+    build_trial_queue,
+    expected_trial_identities,
+    hydrated_training_config,
     hydrated_training_config_sha256,
+    load_campaign,
     load_pinned_init_checkpoints,
+    trial_identity,
+    trial_identity_from_params,
 )
 from scripts.workflow import pinned_inputs
 
@@ -117,10 +125,10 @@ def _write_campaign(
 def test_structured_campaign_compiles_condition_fold_seed_matrix(
     tmp_path: Path,
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path, folds=[0, 1]))
+    campaign = load_campaign(_write_campaign(tmp_path, folds=[0, 1]))
     assert campaign.crossval_num_folds == 2
 
-    queue = worker.build_trial_queue(campaign)
+    queue = build_trial_queue(campaign)
 
     assert queue == [
         {"condition": "baseline", "seed": 42, "fold": 0},
@@ -132,24 +140,24 @@ def test_structured_campaign_compiles_condition_fold_seed_matrix(
         {"condition": "mobility:off", "seed": 42, "fold": 1},
         {"condition": "mobility:off", "seed": 43, "fold": 1},
     ]
-    assert len(worker.expected_trial_identities(campaign)) == 8
+    assert len(expected_trial_identities(campaign)) == 8
 
 
 def test_smoketest_queue_uses_declaration_owned_fold_subset(tmp_path: Path) -> None:
-    campaign = worker.load_campaign(
+    campaign = load_campaign(
         _write_campaign(tmp_path, folds=[0, 1, 2], smoke_folds=[0, 2])
     )
 
     assert campaign.selected_fold_indices(smoketest=False) == (0, 1, 2)
     assert campaign.selected_fold_indices(smoketest=True) == (0, 2)
-    assert len(worker.expected_trial_identities(campaign)) == 12
-    assert len(worker.expected_trial_identities(campaign, smoketest=True)) == 8
+    assert len(expected_trial_identities(campaign)) == 12
+    assert len(expected_trial_identities(campaign, smoketest=True)) == 8
 
 
 def test_folded_objective_enables_manifest_backed_cross_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path, folds=[0, 1]))
+    campaign = load_campaign(_write_campaign(tmp_path, folds=[0, 1]))
     captured: dict[str, list[str]] = {}
     attrs: dict[str, object] = {}
 
@@ -209,7 +217,7 @@ def test_campaign_rejects_fold_outside_manifest_bounds(tmp_path: Path) -> None:
     path.write_text(yaml.safe_dump(campaign), encoding="utf-8")
 
     with pytest.raises(ValueError, match="exceed manifest num_folds"):
-        worker.load_campaign(path)
+        load_campaign(path)
 
 
 def test_campaign_full_coverage_requires_every_manifest_fold(tmp_path: Path) -> None:
@@ -223,14 +231,14 @@ def test_campaign_full_coverage_requires_every_manifest_fold(tmp_path: Path) -> 
     path.write_text(yaml.safe_dump(campaign), encoding="utf-8")
 
     with pytest.raises(ValueError, match="full manifest fold coverage"):
-        worker.load_campaign(path)
+        load_campaign(path)
 
 
 def test_campaign_rejects_undeclared_config_drift(tmp_path: Path) -> None:
     path = _write_campaign(tmp_path, allowed_paths=[])
 
     with pytest.raises(ValueError, match="undeclared config drift"):
-        worker.load_campaign(path)
+        load_campaign(path)
 
 
 def test_campaign_rejects_missing_split_manifest_before_execution(
@@ -242,11 +250,11 @@ def test_campaign_rejects_missing_split_manifest_before_execution(
     path.write_text(yaml.safe_dump(campaign), encoding="utf-8")
 
     with pytest.raises(ValueError, match="split_manifest is required"):
-        worker.load_campaign(path)
+        load_campaign(path)
 
 
 def test_initialize_study_queue_is_idempotent(tmp_path: Path) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path, folds=[0, 1]))
+    campaign = load_campaign(_write_campaign(tmp_path, folds=[0, 1]))
     study = _FakeStudy()
 
     worker.initialize_study_queue(
@@ -256,14 +264,14 @@ def test_initialize_study_queue_is_idempotent(tmp_path: Path) -> None:
         study=study, campaign=campaign, lock_path=tmp_path / "queue.lock"
     )
 
-    identities = [worker._trial_identity(trial.params) for trial in study.trials]
+    identities = [trial_identity_from_params(trial.params) for trial in study.trials]
     assert len(identities) == 8
     assert len(set(identities)) == 8
     assert study.user_attrs["campaign_sha256"] == campaign.sha256
 
 
 def test_initialize_study_queue_rejects_campaign_hash_mismatch(tmp_path: Path) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
     study = _FakeStudy()
     study.user_attrs["campaign_sha256"] = "different-declaration"
 
@@ -291,7 +299,7 @@ def test_campaign_rejects_hydrated_duplicate_model_params_identity(
     path.write_text(yaml.safe_dump(campaign), encoding="utf-8")
 
     with pytest.raises(ValueError, match="same semantic identity"):
-        worker.load_campaign(path)
+        load_campaign(path)
 
 
 def test_campaign_rejects_declared_budget_drift(tmp_path: Path) -> None:
@@ -302,20 +310,20 @@ def test_campaign_rejects_declared_budget_drift(tmp_path: Path) -> None:
     path.write_text(yaml.safe_dump(campaign), encoding="utf-8")
 
     with pytest.raises(ValueError, match="equal budget path training.epochs"):
-        worker.load_campaign(path)
+        load_campaign(path)
 
 
 def test_study_completion_rejects_running_attempt_after_complete(
     tmp_path: Path,
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
     complete_trials = [
         SimpleNamespace(
             params=params,
             system_attrs={},
             state=optuna.trial.TrialState.COMPLETE,
         )
-        for params in worker.build_trial_queue(campaign)
+        for params in build_trial_queue(campaign)
     ]
     study = SimpleNamespace(trials=complete_trials, user_attrs={})
 
@@ -323,7 +331,7 @@ def test_study_completion_rejects_running_attempt_after_complete(
 
     study.trials.append(
         SimpleNamespace(
-            params=worker.build_trial_queue(campaign)[0],
+            params=build_trial_queue(campaign)[0],
             system_attrs={},
             state=optuna.trial.TrialState.RUNNING,
         )
@@ -334,7 +342,7 @@ def test_study_completion_rejects_running_attempt_after_complete(
 def test_parallel_workers_do_not_requeue_running_identities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
     journal = tmp_path / "ablation.journal"
     lock_path = tmp_path / "queue.lock"
     studies = [
@@ -393,7 +401,7 @@ def test_parallel_workers_do_not_requeue_running_identities(
 def test_failed_identity_retries_without_leaving_allocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
     study = optuna.create_study()
     lock_path = tmp_path / "queue.lock"
     worker.initialize_study_queue(study=study, campaign=campaign, lock_path=lock_path)
@@ -426,12 +434,12 @@ def test_failed_identity_retries_without_leaving_allocation(
 def test_journal_completion_status_rejects_duplicate_complete_trial(
     tmp_path: Path,
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
     trials = [
         SimpleNamespace(
             params=params, system_attrs={}, state=optuna.trial.TrialState.COMPLETE
         )
-        for params in worker.build_trial_queue(campaign)
+        for params in build_trial_queue(campaign)
     ]
     study = SimpleNamespace(trials=trials, user_attrs={})
     assert worker.study_completion_status(study, campaign) == "complete"
@@ -454,7 +462,7 @@ def test_journal_completion_status_rejects_duplicate_complete_trial(
 def test_requeue_running_terminalizes_and_replaces_stale_attempt(
     tmp_path: Path,
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
 
     class RecoveryStudy(_FakeStudy):
         def enqueue_trial(self, params):  # noqa: ANN001
@@ -481,7 +489,8 @@ def test_requeue_running_terminalizes_and_replaces_stale_attempt(
     matching = [
         trial
         for trial in study.trials
-        if worker._trial_identity(trial.params) == worker._trial_identity(stale.params)
+        if trial_identity_from_params(trial.params)
+        == trial_identity_from_params(stale.params)
     ]
     assert stale.state == optuna.trial.TrialState.FAIL
     assert [trial.state for trial in matching] == [
@@ -491,7 +500,7 @@ def test_requeue_running_terminalizes_and_replaces_stale_attempt(
 
 
 def test_failed_only_identity_is_requeued_on_queue_recovery(tmp_path: Path) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
     study = _FakeStudy()
     lock_path = tmp_path / "queue.lock"
     worker.initialize_study_queue(study=study, campaign=campaign, lock_path=lock_path)
@@ -503,7 +512,8 @@ def test_failed_only_identity_is_requeued_on_queue_recovery(tmp_path: Path) -> N
     matching = [
         trial
         for trial in study.trials
-        if worker._trial_identity(trial.params) == worker._trial_identity(failed.params)
+        if trial_identity_from_params(trial.params)
+        == trial_identity_from_params(failed.params)
     ]
     assert [trial.state for trial in matching] == [
         optuna.trial.TrialState.FAIL,
@@ -526,7 +536,7 @@ def test_stale_attempt_terminalization_uses_study_tell() -> None:
 def test_closeout_finishes_claimed_trial_without_claiming_another(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
 
     class QueueStudy(_FakeStudy):
         def ask(self):  # noqa: ANN201
@@ -576,7 +586,7 @@ def test_closeout_finishes_claimed_trial_without_claiming_another(
 def test_failed_trial_requeue_receives_study_and_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+    campaign = load_campaign(_write_campaign(tmp_path))
     study = optuna.create_study()
     worker.initialize_study_queue(
         study=study,
@@ -610,7 +620,7 @@ def test_failed_trial_requeue_receives_study_and_identity(
 
     assert len(calls) == 1
     assert calls[0][0] is study
-    assert calls[0][1] == worker.trial_identity(study.trials[0])
+    assert calls[0][1] == trial_identity(study.trials[0])
     assert calls[0][2] == worker.FAILED_ATTEMPT_BUDGET
 
 
@@ -624,7 +634,7 @@ def test_smoke_declared_full_validation_is_not_clamped_to_two_batches(
     document["smoke_overrides"] = {"training": {"epochs": 1, "max_batches": None}}
     campaign_path = tmp_path / "campaign.yaml"
     campaign_path.write_text(yaml.safe_dump(document))
-    campaign = worker.load_campaign(campaign_path)
+    campaign = load_campaign(campaign_path)
     captured: list[str] = []
 
     def load_config(_path: str, *, overrides: list[str]):
@@ -655,16 +665,16 @@ def test_smoke_declared_full_validation_is_not_clamped_to_two_batches(
 
 def test_campaign_stage_is_validated(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="stage must be one of"):
-        worker.load_campaign(_write_campaign(tmp_path, stage="exploratory"))
+        load_campaign(_write_campaign(tmp_path, stage="exploratory"))
 
 
 def test_ablation_stage_with_folds_requires_full_manifest_coverage(
     tmp_path: Path,
 ) -> None:
     with pytest.raises(ValueError, match="require_full_manifest_folds"):
-        worker.load_campaign(_write_campaign(tmp_path, folds=[0, 1], stage="ablation"))
+        load_campaign(_write_campaign(tmp_path, folds=[0, 1], stage="ablation"))
 
-    campaign = worker.load_campaign(
+    campaign = load_campaign(
         _write_campaign(
             tmp_path, folds=[0, 1], stage="ablation", require_full_manifest_folds=True
         )
@@ -679,10 +689,10 @@ def test_ablation_stage_requires_two_conditions_and_two_seeds(tmp_path: Path) ->
     path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
     with pytest.raises(ValueError, match="two paired seeds"):
-        worker.load_campaign(path)
+        load_campaign(path)
     document["stage"] = "ablation_smoke"
     path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
-    assert worker.load_campaign(path).stage == "ablation_smoke"
+    assert load_campaign(path).stage == "ablation_smoke"
 
 
 # --- campaign-declared init checkpoints -------------------------------------
@@ -728,8 +738,8 @@ def _init_campaign_extra(
 
 def _init_campaign(
     tmp_path: Path, *, folds: list[int] | None = None, **kwargs: object
-) -> worker.AblationCampaign:
-    return worker.load_campaign(
+) -> AblationCampaign:
+    return load_campaign(
         _write_campaign(
             tmp_path, folds=folds, extra=_init_campaign_extra(tmp_path, **kwargs)
         )
@@ -737,7 +747,7 @@ def _init_campaign(
 
 
 def _write_run_manifest(
-    run_root: Path, campaign: worker.AblationCampaign, payloads: dict[str, bytes]
+    run_root: Path, campaign: AblationCampaign, payloads: dict[str, bytes]
 ) -> Path:
     """Pin the payloads as prepare would and write the run manifest."""
     inputs = []
@@ -773,7 +783,7 @@ def test_init_campaign_loads_and_requires_the_path_in_declared_drift(
     extra = _init_campaign_extra(tmp_path)
     extra["conditions"][1]["allowed_difference_paths"] = []  # type: ignore[index]
     with pytest.raises(ValueError, match="undeclared config drift"):
-        worker.load_campaign(_write_campaign(tmp_path, extra=extra))
+        load_campaign(_write_campaign(tmp_path, extra=extra))
 
 
 @pytest.mark.parametrize(
@@ -816,7 +826,7 @@ def test_init_campaign_rejects_invalid_declarations(
     mutate(extra)
 
     with pytest.raises(ValueError, match=message):
-        worker.load_campaign(_write_campaign(tmp_path, extra=extra))
+        load_campaign(_write_campaign(tmp_path, extra=extra))
 
 
 def test_init_checkpoint_path_in_fixed_overrides_is_rejected(tmp_path: Path) -> None:
@@ -826,7 +836,7 @@ def test_init_checkpoint_path_in_fixed_overrides_is_rejected(tmp_path: Path) -> 
     }
 
     with pytest.raises(ValueError, match="fixed_overrides must not set"):
-        worker.load_campaign(_write_campaign(tmp_path, extra=extra))
+        load_campaign(_write_campaign(tmp_path, extra=extra))
 
 
 def test_campaign_hash_ignores_checkpoint_location(tmp_path: Path) -> None:
@@ -873,7 +883,7 @@ def test_pinned_checkpoints_must_match_declared_names(tmp_path: Path) -> None:
 
 def _capture_objective(
     monkeypatch: pytest.MonkeyPatch,
-    campaign: worker.AblationCampaign,
+    campaign: AblationCampaign,
     tmp_path: Path,
     condition: str,
 ) -> tuple[list[str], dict[str, object], list[Path]]:
@@ -921,7 +931,7 @@ def test_objective_passes_the_pinned_path_and_records_the_hash(
     manifest = _write_run_manifest(
         run_root, campaign, {"synth-a": b"checkpoint a", "synth-b": b"checkpoint b"}
     )
-    bound = worker.bind_pinned_init_checkpoints(campaign, manifest)
+    bound = bind_pinned_init_checkpoints(campaign, manifest)
     pinned = run_root / "inputs/campaign_init" / campaign.campaign_id / "synth-a.pt"
 
     overrides, attrs, experiment_dirs = _capture_objective(
@@ -955,7 +965,7 @@ def test_objective_rejects_a_tampered_pinned_checkpoint(
         campaign,
         {"synth-a": b"checkpoint a", "synth-b": b"checkpoint b"},
     )
-    bound = worker.bind_pinned_init_checkpoints(campaign, manifest)
+    bound = bind_pinned_init_checkpoints(campaign, manifest)
     tampered = bound.pinned_init_checkpoints["synth-a"].path
     tampered.chmod(0o644)
     tampered.write_bytes(b"tampered")
@@ -985,7 +995,7 @@ def test_hydrated_identity_follows_checkpoint_hash_not_path(tmp_path: Path) -> N
 
     def digest(manifest: Path, condition: str) -> str:
         return hydrated_training_config_sha256(
-            worker.bind_pinned_init_checkpoints(campaign, manifest),
+            bind_pinned_init_checkpoints(campaign, manifest),
             condition=condition,
             fold=0,
             seed=42,
@@ -1003,8 +1013,8 @@ def test_reuse_acceptance_distinguishes_checkpoint_hashes(tmp_path: Path) -> Non
     manifest = _write_run_manifest(
         tmp_path / "run", campaign, {"synth-a": b"one", "synth-b": b"b"}
     )
-    bound = worker.bind_pinned_init_checkpoints(campaign, manifest)
-    hydrated = worker.hydrated_training_config(bound, condition="ft-a", fold=0, seed=42)
+    bound = bind_pinned_init_checkpoints(campaign, manifest)
+    hydrated = hydrated_training_config(bound, condition="ft-a", fold=0, seed=42)
     execution = worker.ExecutionIdentity(
         source_bundle_sha256="a" * 64,
         container_digest="c" * 64,
@@ -1048,7 +1058,7 @@ def test_reuse_acceptance_distinguishes_checkpoint_hashes(tmp_path: Path) -> Non
     other_manifest = _write_run_manifest(
         tmp_path / "run-other", campaign, {"synth-a": b"two", "synth-b": b"b"}
     )
-    rebound = worker.bind_pinned_init_checkpoints(campaign, other_manifest)
+    rebound = bind_pinned_init_checkpoints(campaign, other_manifest)
     reasons = worker.reuse_rejection_reasons(
         record, campaign=rebound, execution=execution
     )
@@ -1061,7 +1071,7 @@ def test_study_queue_records_and_checks_init_hashes(tmp_path: Path) -> None:
     manifest = _write_run_manifest(
         tmp_path / "run", campaign, {"synth-a": b"one", "synth-b": b"b"}
     )
-    bound = worker.bind_pinned_init_checkpoints(campaign, manifest)
+    bound = bind_pinned_init_checkpoints(campaign, manifest)
     study = _FakeStudy()
     lock = tmp_path / "queue.lock"
 
@@ -1077,7 +1087,7 @@ def test_study_queue_records_and_checks_init_hashes(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="init checkpoint SHA-256 identities"):
         worker.initialize_study_queue(
             study=study,  # type: ignore[arg-type]
-            campaign=worker.bind_pinned_init_checkpoints(campaign, changed),
+            campaign=bind_pinned_init_checkpoints(campaign, changed),
             lock_path=lock,
         )
     with pytest.raises(ValueError, match="not bound to run-pinned copies"):

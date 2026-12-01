@@ -108,7 +108,7 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-def _mapping(value: Any, *, field: str) -> dict[str, Any]:
+def require_mapping(value: Any, *, field: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{field} must be a mapping")
     return value
@@ -271,6 +271,7 @@ def _validate_conditions(campaign: AblationCampaign) -> None:
             condition=condition.name,
             seed=seed,
             fold=fold,
+            crossval_manifest=None if fold is None else str(campaign.split_manifest),
             init_checkpoint=(
                 None
                 if condition.init_checkpoint is None
@@ -362,7 +363,7 @@ def load_campaign(path: Path) -> AblationCampaign:
         raise ValueError(f"Cannot read campaign {path}: {exc}") from exc
     except yaml.YAMLError as exc:
         raise ValueError(f"Cannot parse campaign {path}: {exc}") from exc
-    root = _mapping(raw, field="campaign")
+    root = require_mapping(raw, field="campaign")
     required = {
         "schema_version",
         "campaign_id",
@@ -395,10 +396,10 @@ def load_campaign(path: Path) -> AblationCampaign:
     if not base_config.is_file():
         raise ValueError(f"Cannot read base_config {base_config}")
     fixed_overrides = _promote_model_params(
-        _mapping(root["fixed_overrides"], field="fixed_overrides")
+        require_mapping(root["fixed_overrides"], field="fixed_overrides")
     )
     smoke_overrides = _promote_model_params(
-        _mapping(root.get("smoke_overrides", {}), field="smoke_overrides")
+        require_mapping(root.get("smoke_overrides", {}), field="smoke_overrides")
     )
     _reject_direct_init_checkpoint_path(fixed_overrides, field="fixed_overrides")
     _reject_direct_init_checkpoint_path(smoke_overrides, field="smoke_overrides")
@@ -409,7 +410,7 @@ def load_campaign(path: Path) -> AblationCampaign:
     conditions: list[CampaignCondition] = []
     names: set[str] = set()
     for index, raw_condition in enumerate(raw_conditions):
-        item = _mapping(raw_condition, field=f"conditions[{index}]")
+        item = require_mapping(raw_condition, field=f"conditions[{index}]")
         for field in ("name", "hypothesis", "overrides", "allowed_difference_paths"):
             if field not in item:
                 raise ValueError(f"conditions[{index}] is missing {field}")
@@ -418,7 +419,7 @@ def load_campaign(path: Path) -> AblationCampaign:
             raise ValueError(f"duplicate condition name: {name}")
         names.add(name)
         condition_overrides = _promote_model_params(
-            _mapping(item["overrides"], field=f"conditions[{index}].overrides")
+            require_mapping(item["overrides"], field=f"conditions[{index}].overrides")
         )
         _reject_direct_init_checkpoint_path(
             condition_overrides, field=f"condition {name!r} overrides"
@@ -461,7 +462,7 @@ def load_campaign(path: Path) -> AblationCampaign:
     fold_indices: tuple[int, ...] = ()
     crossval_num_folds: int | None = None
     if root.get("cross_validation") is not None:
-        cv = _mapping(root["cross_validation"], field="cross_validation")
+        cv = require_mapping(root["cross_validation"], field="cross_validation")
         folds_raw = cv.get("fold_indices", [])
         if not isinstance(folds_raw, list) or any(
             not isinstance(fold, int) or isinstance(fold, bool) or fold < 0
@@ -510,12 +511,12 @@ def load_campaign(path: Path) -> AblationCampaign:
                     "cross_validation.fold_indices exceed manifest num_folds "
                     f"{crossval_num_folds}: {invalid_folds}"
                 )
-    metrics = _mapping(root["metrics"], field="metrics")
-    primary = _mapping(metrics.get("primary"), field="metrics.primary")
-    completeness_requirements = _mapping(
+    metrics = require_mapping(root["metrics"], field="metrics")
+    primary = require_mapping(metrics.get("primary"), field="metrics.primary")
+    completeness_requirements = require_mapping(
         root["completeness_requirements"], field="completeness_requirements"
     )
-    provenance_requirements = _mapping(
+    provenance_requirements = require_mapping(
         root["provenance_requirements"], field="provenance_requirements"
     )
     required_completeness = {
@@ -578,7 +579,7 @@ def load_campaign(path: Path) -> AblationCampaign:
             raise ValueError("stage 'ablation' requires at least two paired seeds")
     allowed_reuse_code_identities: tuple[str, ...] = ()
     if root.get("reuse") is not None:
-        reuse = _mapping(root["reuse"], field="reuse")
+        reuse = require_mapping(root["reuse"], field="reuse")
         if set(reuse) != {"allow_code_identities"}:
             raise ValueError("reuse must contain only allow_code_identities")
         allowed_reuse_code_identities = _string_list(
@@ -598,7 +599,7 @@ def load_campaign(path: Path) -> AblationCampaign:
     )
     if primary_direction not in {"minimize", "maximize"}:
         raise ValueError("metrics.primary.direction must be 'minimize' or 'maximize'")
-    raw_budget_policy = _mapping(
+    raw_budget_policy = require_mapping(
         root["equal_budget_policy"], field="equal_budget_policy"
     )
     if set(raw_budget_policy) != {"paths"}:
@@ -644,10 +645,10 @@ def load_campaign(path: Path) -> AblationCampaign:
             metrics.get("diagnostic", []), field="metrics.diagnostic"
         ),
         equal_budget_policy=EqualBudgetPolicy(paths=budget_paths),
-        completeness_requirements=_mapping(
+        completeness_requirements=require_mapping(
             root["completeness_requirements"], field="completeness_requirements"
         ),
-        provenance_requirements=_mapping(
+        provenance_requirements=require_mapping(
             root["provenance_requirements"], field="provenance_requirements"
         ),
         allowed_reuse_code_identities=allowed_reuse_code_identities,
@@ -685,7 +686,7 @@ def bind_pinned_init_checkpoints(
     )
 
 
-def _require_pinned_init_checkpoints(campaign: AblationCampaign) -> None:
+def require_pinned_init_checkpoints(campaign: AblationCampaign) -> None:
     if set(campaign.pinned_init_checkpoints) != set(campaign.init_checkpoints):
         raise ValueError(
             "campaign init_checkpoints are not bound to run-pinned copies; "
@@ -728,7 +729,9 @@ def build_trial_queue(
     return queue
 
 
-def _trial_identity(params: Mapping[str, object]) -> tuple[str, int, int | None] | None:
+def trial_identity_from_params(
+    params: Mapping[str, object],
+) -> tuple[str, int, int | None] | None:
     condition, seed, fold = (
         params.get("condition"),
         params.get("seed"),
@@ -744,11 +747,11 @@ def _trial_identity(params: Mapping[str, object]) -> tuple[str, int, int | None]
 def trial_identity(
     trial: optuna.trial.FrozenTrial,
 ) -> tuple[str, int, int | None] | None:
-    identity = _trial_identity(trial.params)
+    identity = trial_identity_from_params(trial.params)
     if identity is not None:
         return identity
     fixed = trial.system_attrs.get("fixed_params", {})
-    return _trial_identity(fixed) if isinstance(fixed, Mapping) else None
+    return trial_identity_from_params(fixed) if isinstance(fixed, Mapping) else None
 
 
 def expected_trial_identities(
@@ -757,7 +760,7 @@ def expected_trial_identities(
     return {
         identity
         for params in build_trial_queue(campaign, smoketest=smoketest)
-        if (identity := _trial_identity(params)) is not None
+        if (identity := trial_identity_from_params(params)) is not None
     }
 
 
@@ -767,6 +770,7 @@ def trial_overrides(
     condition: str,
     seed: int,
     fold: int | None,
+    crossval_manifest: str | None,
     init_checkpoint: str | None,
     smoketest: bool,
 ) -> list[str]:
@@ -776,7 +780,11 @@ def trial_overrides(
     with this list. ``init_checkpoint`` is the value of
     ``training.init_checkpoint_path``: the declared path for validation,
     ``sha256:<hex>`` for the identity hash and the run-pinned path for a trial.
-    Give it exactly when the condition declares an init checkpoint. An unknown
+    Give it exactly when the condition declares an init checkpoint.
+    ``crossval_manifest`` is the value of ``training.crossval_manifest_path``:
+    the campaign split manifest path for validation and a trial, and
+    ``sha256:<hex>`` of its content for the identity hash. Give it exactly when
+    ``fold`` is given. An unknown
     condition raises ``KeyError``; a seed or fold outside the campaign raises
     ``ValueError``. A trial
     adds only run labels (``output.*``) and ``output.log_dir`` to this list.
@@ -788,6 +796,17 @@ def trial_overrides(
         fold is not None and fold not in campaign.fold_indices
     ):
         raise ValueError(f"fold {fold!r} is not a fold of the campaign")
+    if fold is not None and (
+        campaign.split_manifest is None or campaign.crossval_num_folds is None
+    ):
+        raise ValueError(
+            "a campaign with folds must declare cross_validation.split_manifest"
+        )
+    if (fold is None) != (crossval_manifest is None):
+        raise ValueError(
+            f"fold {fold!r} needs crossval_manifest exactly when it is a fold; "
+            f"got crossval_manifest={crossval_manifest!r}"
+        )
     if (spec.init_checkpoint is None) != (init_checkpoint is None):
         raise ValueError(
             f"condition {condition!r} declares init checkpoint "
@@ -805,13 +824,11 @@ def trial_overrides(
         "output.write_granular_eval=true",
     ]
     if fold is not None:
-        assert campaign.split_manifest is not None
-        assert campaign.crossval_num_folds is not None
         overrides += [
             "training.crossval_enabled=true",
             f"training.crossval_num_folds={campaign.crossval_num_folds}",
             f"training.crossval_fold_index={fold}",
-            f"training.crossval_manifest_path={campaign.split_manifest}",
+            f"training.crossval_manifest_path={crossval_manifest}",
         ]
     if smoketest:
         overrides += _as_cli_overrides(campaign.smoke_overrides)
@@ -825,7 +842,9 @@ def trial_overrides(
 
 # The identity hash covers the full trial overrides, crossval keys included,
 # since version 2. Reuse records of version 1 hashed a config without
-# crossval_enabled, crossval_num_folds and crossval_manifest_path.
+# crossval_enabled, crossval_num_folds and crossval_manifest_path. In version 2
+# crossval_manifest_path is the SHA-256 of the manifest content, so the hash
+# does not depend on the working directory or the manifest location.
 TRAINING_CONFIG_IDENTITY_VERSION = 2
 TRAINING_ONLY_EXCLUSIONS = (
     ("output",),
@@ -847,20 +866,31 @@ def _without_evaluation_controls(config: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def crossval_manifest_identity_value(path: Path) -> str:
+    """Path-independent stand-in for ``training.crossval_manifest_path``."""
+    return f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+
+
 def hydrated_training_config(
     campaign: AblationCampaign, *, condition: str, fold: int | None, seed: int
 ) -> dict[str, Any]:
     """Resolve the training config of one campaign cell (reuse identity).
 
-    This is the config a production trial trains. A fine-tuning condition's
-    ``training.init_checkpoint_path`` is the pinned checkpoint's SHA-256, never
-    its location, so the identity follows the checkpoint content and is
-    independent of any path string.
+    This is the config a production trial trains, with two declared
+    differences. A fine-tuning condition's ``training.init_checkpoint_path`` is
+    the pinned checkpoint's SHA-256, and ``training.crossval_manifest_path`` is
+    the split manifest's SHA-256. The identity thus follows file content and is
+    independent of any path string and of the working directory.
     """
+    crossval_manifest = (
+        None
+        if fold is None or campaign.split_manifest is None
+        else crossval_manifest_identity_value(campaign.split_manifest)
+    )
     init_name = campaign.conditions_by_name[condition].init_checkpoint
     init_checkpoint: str | None = None
     if init_name is not None:
-        _require_pinned_init_checkpoints(campaign)
+        require_pinned_init_checkpoints(campaign)
         init_checkpoint = init_checkpoint_identity_value(
             campaign.pinned_init_checkpoints[init_name].sha256
         )
@@ -869,6 +899,7 @@ def hydrated_training_config(
         condition=condition,
         seed=seed,
         fold=fold,
+        crossval_manifest=crossval_manifest,
         init_checkpoint=init_checkpoint,
         smoketest=False,
     )

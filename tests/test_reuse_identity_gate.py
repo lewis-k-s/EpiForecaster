@@ -12,7 +12,11 @@ import yaml
 from scripts.hpo import ablation_worker as worker
 from scripts.hpo.campaign import (
     TRAINING_CONFIG_IDENTITY_VERSION,
+    AblationCampaign,
+    hydrated_training_config,
     hydrated_training_config_sha256,
+    load_campaign,
+    trial_identity,
 )
 from tests.test_ablation_worker import _write_campaign
 
@@ -22,18 +26,16 @@ CONTAINER = "c" * 64
 IDENTITY = ("baseline", 42, 0)
 
 
-def _campaign(tmp_path: Path, **extra: object) -> worker.AblationCampaign:
-    return worker.load_campaign(
+def _campaign(tmp_path: Path, **extra: object) -> AblationCampaign:
+    return load_campaign(
         _write_campaign(tmp_path, folds=[0, 1], extra=dict(extra) or None)
     )
 
 
 def _execution(
-    campaign: worker.AblationCampaign, *, bundle: str = BUNDLE
+    campaign: AblationCampaign, *, bundle: str = BUNDLE
 ) -> worker.ExecutionIdentity:
-    hydrated = worker.hydrated_training_config(
-        campaign, condition="baseline", fold=0, seed=42
-    )
+    hydrated = hydrated_training_config(campaign, condition="baseline", fold=0, seed=42)
     outputs = {
         Path(str(hydrated["data"]["dataset_path"])).as_posix(): "d" * 32,
         Path(str(hydrated["data"]["region2vec_path"])).as_posix(): "e" * 32,
@@ -45,9 +47,7 @@ def _execution(
     )
 
 
-def _record(
-    campaign: worker.AblationCampaign, **overrides: object
-) -> dict[str, object]:
+def _record(campaign: AblationCampaign, **overrides: object) -> dict[str, object]:
     record: dict[str, object] = {
         "condition": IDENTITY[0],
         "seed": IDENTITY[1],
@@ -67,7 +67,7 @@ def _record(
 
 
 def _receipt(
-    tmp_path: Path, campaign: worker.AblationCampaign, records: list[dict[str, object]]
+    tmp_path: Path, campaign: AblationCampaign, records: list[dict[str, object]]
 ) -> Path:
     path = tmp_path / "receipt.json"
     path.write_text(
@@ -205,7 +205,7 @@ def test_record_reused_trials_adds_complete_trials_once(tmp_path: Path) -> None:
     assert len(study.trials) == 1
     trial = study.trials[0]
     assert trial.state == optuna.trial.TrialState.COMPLETE
-    assert worker.trial_identity(trial) == IDENTITY
+    assert trial_identity(trial) == IDENTITY
     assert trial.user_attrs["campaign_sha256"] == campaign.sha256
     assert (
         trial.user_attrs["optuna_value_purpose"]
@@ -229,9 +229,9 @@ def test_rejected_record_is_queued_for_training(tmp_path: Path) -> None:
     )
 
     states = {
-        worker.trial_identity(trial): trial.state
+        trial_identity(trial): trial.state
         for trial in study.trials
-        if worker.trial_identity(trial) == IDENTITY
+        if trial_identity(trial) == IDENTITY
     }
     assert states == {IDENTITY: optuna.trial.TrialState.WAITING}
 

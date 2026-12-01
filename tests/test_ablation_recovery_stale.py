@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from scripts.hpo import ablation_worker as worker
+from scripts.hpo.campaign import AblationCampaign, load_campaign, trial_identity
 from scripts.workflow.run_config import load_template, validate_workflow_contract
 from tests.test_ablation_worker import _write_campaign
 
@@ -40,8 +41,8 @@ def test_ablation_contract_rejects_missing_stale_recovery() -> None:
         validate_workflow_contract(document)
 
 
-def _campaign_and_study(tmp_path: Path) -> tuple[worker.AblationCampaign, optuna.Study]:
-    campaign = worker.load_campaign(_write_campaign(tmp_path))
+def _campaign_and_study(tmp_path: Path) -> tuple[AblationCampaign, optuna.Study]:
+    campaign = load_campaign(_write_campaign(tmp_path))
     study = optuna.create_study()
     return campaign, study
 
@@ -58,7 +59,7 @@ def _claim_identity(
     """Claim queued attempts until the requested identity is RUNNING."""
     while True:
         trial = _start_in_allocation(study, allocation)
-        if worker.trial_identity(study.trials[trial.number]) == identity:
+        if trial_identity(study.trials[trial.number]) == identity:
             return
 
 
@@ -67,7 +68,7 @@ def test_killed_running_trial_is_recovered_and_requeued(tmp_path: Path) -> None:
     lock = tmp_path / "queue.lock"
     worker.initialize_study_queue(study=study, campaign=campaign, lock_path=lock)
     killed = _start_in_allocation(study, "100")
-    identity = worker.trial_identity(study.trials[killed.number])
+    identity = trial_identity(study.trials[killed.number])
 
     # Next allocation: the old RUNNING attempt is stale and must not block.
     worker.initialize_study_queue(
@@ -78,7 +79,7 @@ def test_killed_running_trial_is_recovered_and_requeued(tmp_path: Path) -> None:
         active_allocation_id="101",
     )
 
-    attempts = [t for t in study.trials if worker.trial_identity(t) == identity]
+    attempts = [t for t in study.trials if trial_identity(t) == identity]
     assert [t.state for t in attempts] == [
         optuna.trial.TrialState.FAIL,
         optuna.trial.TrialState.WAITING,
@@ -91,7 +92,7 @@ def test_wall_time_kills_do_not_exhaust_the_failure_budget(tmp_path: Path) -> No
     campaign, study = _campaign_and_study(tmp_path)
     lock = tmp_path / "queue.lock"
     worker.initialize_study_queue(study=study, campaign=campaign, lock_path=lock)
-    identity = worker.trial_identity(study.trials[0])
+    identity = trial_identity(study.trials[0])
 
     # More kills than FAILED_ATTEMPT_BUDGET, all below the stale-recovery bound.
     for allocation in range(worker.STALE_RECOVERY_BUDGET):
@@ -103,7 +104,7 @@ def test_wall_time_kills_do_not_exhaust_the_failure_budget(tmp_path: Path) -> No
             recover_stale_running=True,
             active_allocation_id="next",
         )
-    attempts = [t for t in study.trials if worker.trial_identity(t) == identity]
+    attempts = [t for t in study.trials if trial_identity(t) == identity]
     assert worker._budgeted_failures(study, attempts) == 0
     assert attempts[-1].state == optuna.trial.TrialState.WAITING
     assert worker.study_completion_status(study, campaign) == "pending"
@@ -113,7 +114,7 @@ def test_repeated_kills_beyond_the_bound_exhaust_the_budget(tmp_path: Path) -> N
     campaign, study = _campaign_and_study(tmp_path)
     lock = tmp_path / "queue.lock"
     worker.initialize_study_queue(study=study, campaign=campaign, lock_path=lock)
-    identity = worker.trial_identity(study.trials[0])
+    identity = trial_identity(study.trials[0])
     for allocation in range(
         worker.STALE_RECOVERY_BUDGET + worker.FAILED_ATTEMPT_BUDGET
     ):
@@ -125,7 +126,7 @@ def test_repeated_kills_beyond_the_bound_exhaust_the_budget(tmp_path: Path) -> N
             recover_stale_running=True,
             active_allocation_id="next",
         )
-    attempts = [t for t in study.trials if worker.trial_identity(t) == identity]
+    attempts = [t for t in study.trials if trial_identity(t) == identity]
     assert worker._budgeted_failures(study, attempts) == worker.FAILED_ATTEMPT_BUDGET
     with pytest.raises(ValueError, match="exhausted its retry budget"):
         worker.study_completion_status(study, campaign)

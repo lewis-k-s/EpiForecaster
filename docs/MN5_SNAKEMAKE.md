@@ -393,7 +393,8 @@ hash equal those of the executing run, and its source bundle hash equals the
 run's or is listed in the campaign field `reuse.allow_code_identities`. The
 hydrated training config is the config that a trial of the campaign cell
 trains, including the cross-validation keys, with the init checkpoint SHA-256
-in place of its path. A record must also set
+and the split manifest SHA-256 in place of their paths. Thus the hash does not
+change with the working directory or the file location. A record must also set
 `training_config_identity_version: 2`. Version 1 records hashed a config
 without `crossval_enabled`, `crossval_num_folds` and `crossval_manifest_path`.
 The worker rejects them with `training_config_identity_version_mismatch`;

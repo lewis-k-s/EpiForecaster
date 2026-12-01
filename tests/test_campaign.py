@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
 from models.configs import EpiForecasterConfig
 from scripts.hpo import ablation_worker as worker
 from scripts.hpo.campaign import (
     AblationCampaign,
     bind_pinned_init_checkpoints,
+    crossval_manifest_identity_value,
     hydrated_training_config_sha256,
     load_campaign,
     training_config_sha256,
@@ -65,6 +69,18 @@ def _trained_config(
     return received[0]
 
 
+def _with_manifest_identity(
+    trained: dict[str, Any], campaign: AblationCampaign
+) -> dict[str, Any]:
+    """Replace the trained manifest path with its identity value."""
+    assert campaign.split_manifest is not None
+    assert trained["training"]["crossval_manifest_path"] == str(campaign.split_manifest)
+    trained["training"]["crossval_manifest_path"] = crossval_manifest_identity_value(
+        campaign.split_manifest
+    )
+    return trained
+
+
 @pytest.mark.parametrize("condition", ["baseline", "mobility:off"])
 def test_identity_hash_is_the_hash_of_the_trained_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, condition: str
@@ -76,12 +92,13 @@ def test_identity_hash_is_the_hash_of_the_trained_config(
     )
 
     assert trained.training.crossval_enabled is True
-    assert training_config_sha256(trained.to_dict()) == (
+    identity = _with_manifest_identity(trained.to_dict(), campaign)
+    assert training_config_sha256(identity) == (
         hydrated_training_config_sha256(campaign, condition=condition, fold=1, seed=43)
     )
 
 
-def test_identity_hash_differs_from_the_trained_config_only_in_the_init_path(
+def test_identity_hash_differs_from_the_trained_config_only_in_file_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     campaign = _init_campaign(tmp_path, folds=[0, 1])
@@ -94,6 +111,7 @@ def test_identity_hash_differs_from_the_trained_config_only_in_the_init_path(
     trained = _trained_config(
         monkeypatch, bound, tmp_path, condition="ft-a", seed=42, fold=0
     ).to_dict()
+    trained = _with_manifest_identity(trained, bound)
 
     assert trained["training"]["init_checkpoint_path"] == str(pin.path)
     trained["training"]["init_checkpoint_path"] = init_checkpoint_identity_value(
@@ -106,7 +124,12 @@ def test_identity_hash_differs_from_the_trained_config_only_in_the_init_path(
 
 def test_trial_overrides_reject_a_cell_outside_the_campaign(tmp_path: Path) -> None:
     campaign = load_campaign(_write_campaign(tmp_path, folds=[0, 1]))
-    cell = {"condition": "baseline", "init_checkpoint": None, "smoketest": False}
+    cell = {
+        "condition": "baseline",
+        "crossval_manifest": "splits.json",
+        "init_checkpoint": None,
+        "smoketest": False,
+    }
 
     with pytest.raises(ValueError, match="paired model seed"):
         trial_overrides(campaign, seed=7, fold=0, **cell)  # type: ignore[arg-type]
@@ -120,7 +143,58 @@ def test_trial_overrides_reject_a_cell_outside_the_campaign(tmp_path: Path) -> N
             condition="baseline",
             seed=42,
             fold=0,
+            crossval_manifest="splits.json",
             init_checkpoint="/x.pt",
+            smoketest=False,
+        )
+
+
+def _relative_manifest_campaign(directory: Path, manifest_text: str) -> Path:
+    """Write a campaign whose split manifest is a path relative to the cwd."""
+    directory.mkdir()
+    path = _write_campaign(directory, folds=[0, 1])
+    (directory / "splits.json").write_text(manifest_text, encoding="utf-8")
+    declaration = yaml.safe_load(path.read_text(encoding="utf-8"))
+    declaration["cross_validation"]["split_manifest"] = "splits.json"
+    path.write_text(yaml.safe_dump(declaration, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def _identity_from(directory: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.chdir(directory)
+    campaign = load_campaign(directory / "campaign.yaml")
+    return hydrated_training_config_sha256(
+        campaign, condition="baseline", fold=1, seed=42
+    )
+
+
+def test_identity_hash_names_the_manifest_by_content_not_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = '{"num_folds": 2, "folds": []}\n'
+    _relative_manifest_campaign(tmp_path / "one", manifest)
+    _relative_manifest_campaign(tmp_path / "two", manifest)
+    _relative_manifest_campaign(tmp_path / "three", manifest.replace("[]", "[[]]"))
+
+    first = _identity_from(tmp_path / "one", monkeypatch)
+
+    assert _identity_from(tmp_path / "two", monkeypatch) == first
+    assert _identity_from(tmp_path / "three", monkeypatch) != first
+
+
+def test_trial_overrides_reject_a_fold_without_a_split_manifest(
+    tmp_path: Path,
+) -> None:
+    campaign = load_campaign(_write_campaign(tmp_path, folds=[0, 1]))
+
+    with pytest.raises(ValueError, match="split_manifest"):
+        trial_overrides(
+            replace(campaign, split_manifest=None),
+            condition="baseline",
+            seed=42,
+            fold=0,
+            crossval_manifest=None,
+            init_checkpoint=None,
             smoketest=False,
         )
 

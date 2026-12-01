@@ -30,9 +30,9 @@ from models.configs import EpiForecasterConfig
 from scripts.hpo.campaign import (
     TRAINING_CONFIG_IDENTITY_VERSION,
     AblationCampaign,
-    _mapping,
-    _require_pinned_init_checkpoints,
-    _trial_identity,
+    require_mapping,
+    require_pinned_init_checkpoints,
+    trial_identity_from_params,
     bind_pinned_init_checkpoints,
     build_trial_queue,
     expected_trial_identities,
@@ -116,9 +116,9 @@ class ExecutionIdentity:
 def load_execution_identity(manifest_path: Path) -> ExecutionIdentity:
     """Read the identities that prepare wrote into the run manifest."""
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    identity = _mapping(manifest.get("identity"), field="manifest.identity")
-    targets = _mapping(
-        _mapping(manifest.get("dvc"), field="manifest.dvc").get("targets"),
+    identity = require_mapping(manifest.get("identity"), field="manifest.identity")
+    targets = require_mapping(
+        require_mapping(manifest.get("dvc"), field="manifest.dvc").get("targets"),
         field="manifest.dvc.targets",
     )
     source = _bare_sha256(identity.get("source_snapshot_sha256"))
@@ -351,7 +351,7 @@ def initialize_study_queue(
             name: pin.sha256
             for name, pin in sorted(campaign.pinned_init_checkpoints.items())
         }
-        _require_pinned_init_checkpoints(campaign)
+        require_pinned_init_checkpoints(campaign)
         recorded_init_hashes = study.user_attrs.get(INIT_CHECKPOINT_SHA256_ATTR)
         if recorded_init_hashes is not None and recorded_init_hashes != init_hashes:
             raise ValueError(
@@ -388,7 +388,7 @@ def initialize_study_queue(
 
         replacements = []
         for params in expected_params:
-            identity = _trial_identity(params)
+            identity = trial_identity_from_params(params)
             assert identity is not None
             attempts = attempts_by_identity.get(identity, [])
             if any(
@@ -617,7 +617,9 @@ def run_queued_trials(
                     return False
                 continue
             trial = study.ask()
-            identity = _trial_identity(trial.system_attrs.get("fixed_params", {}))
+            identity = trial_identity_from_params(
+                trial.system_attrs.get("fixed_params", {})
+            )
             if identity not in expected:
                 raise RuntimeError(
                     "JournalStorage returned an identity outside the campaign queue"
@@ -692,7 +694,7 @@ def objective(
     _set_campaign_trial_attrs(trial, campaign, condition_name, seed, fold)
     init_pin: PinnedFile | None = None
     if condition.init_checkpoint is not None:
-        _require_pinned_init_checkpoints(campaign)
+        require_pinned_init_checkpoints(campaign)
         init_pin = campaign.pinned_init_checkpoints[condition.init_checkpoint]
         verify_file(
             init_pin,
@@ -708,6 +710,7 @@ def objective(
         condition=condition_name,
         seed=seed,
         fold=fold,
+        crossval_manifest=None if fold is None else str(campaign.split_manifest),
         init_checkpoint=None if init_pin is None else str(init_pin.path),
         smoketest=smoketest,
     )
