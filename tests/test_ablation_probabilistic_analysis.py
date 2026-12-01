@@ -13,7 +13,7 @@ from evaluation.ablation_probabilistic_analysis import (
     build_probabilistic_campaign_outputs,
 )
 from scripts.analysis.analyze_ablations import AblationRun
-from scripts.hpo.ablation_worker import load_campaign
+from scripts.hpo.campaign import load_campaign
 
 
 def _campaign(tmp_path: Path, mobility_path: Path) -> Path:

@@ -14,6 +14,11 @@ import pytest
 import yaml
 
 from scripts.hpo import ablation_worker as worker
+from scripts.hpo.campaign import (
+    TRAINING_CONFIG_IDENTITY_VERSION,
+    hydrated_training_config_sha256,
+    load_pinned_init_checkpoints,
+)
 from scripts.workflow import pinned_inputs
 
 
@@ -721,9 +726,13 @@ def _init_campaign_extra(
     }
 
 
-def _init_campaign(tmp_path: Path, **kwargs: object) -> worker.AblationCampaign:
+def _init_campaign(
+    tmp_path: Path, *, folds: list[int] | None = None, **kwargs: object
+) -> worker.AblationCampaign:
     return worker.load_campaign(
-        _write_campaign(tmp_path, extra=_init_campaign_extra(tmp_path, **kwargs))
+        _write_campaign(
+            tmp_path, folds=folds, extra=_init_campaign_extra(tmp_path, **kwargs)
+        )
     )
 
 
@@ -839,7 +848,7 @@ def test_pinned_checkpoints_are_verified_against_the_manifest(tmp_path: Path) ->
         run_root, campaign, {"synth-a": b"checkpoint a", "synth-b": b"checkpoint b"}
     )
 
-    pins = worker.load_pinned_init_checkpoints(manifest, campaign)
+    pins = load_pinned_init_checkpoints(manifest, campaign)
 
     assert pins["synth-a"].path == (
         run_root / "inputs/campaign_init" / campaign.campaign_id / "synth-a.pt"
@@ -849,7 +858,7 @@ def test_pinned_checkpoints_are_verified_against_the_manifest(tmp_path: Path) ->
     pins["synth-b"].path.chmod(0o644)
     pins["synth-b"].path.write_bytes(b"tampered")
     with pytest.raises(ValueError, match="failed validation"):
-        worker.load_pinned_init_checkpoints(manifest, campaign)
+        load_pinned_init_checkpoints(manifest, campaign)
 
 
 def test_pinned_checkpoints_must_match_declared_names(tmp_path: Path) -> None:
@@ -859,7 +868,7 @@ def test_pinned_checkpoints_must_match_declared_names(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ValueError, match="does not pin the campaign"):
-        worker.load_pinned_init_checkpoints(manifest, campaign)
+        load_pinned_init_checkpoints(manifest, campaign)
 
 
 def _capture_objective(
@@ -963,7 +972,7 @@ def test_objective_requires_a_bound_campaign(
 
 
 def test_hydrated_identity_follows_checkpoint_hash_not_path(tmp_path: Path) -> None:
-    campaign = _init_campaign(tmp_path)
+    campaign = _init_campaign(tmp_path, folds=[0, 1])
     manifest_one = _write_run_manifest(
         tmp_path / "run1", campaign, {"synth-a": b"one", "synth-b": b"b"}
     )
@@ -975,7 +984,7 @@ def test_hydrated_identity_follows_checkpoint_hash_not_path(tmp_path: Path) -> N
     )
 
     def digest(manifest: Path, condition: str) -> str:
-        return worker.hydrated_training_config_sha256(
+        return hydrated_training_config_sha256(
             worker.bind_pinned_init_checkpoints(campaign, manifest),
             condition=condition,
             fold=0,
@@ -990,7 +999,7 @@ def test_hydrated_identity_follows_checkpoint_hash_not_path(tmp_path: Path) -> N
 
 
 def test_reuse_acceptance_distinguishes_checkpoint_hashes(tmp_path: Path) -> None:
-    campaign = _init_campaign(tmp_path)
+    campaign = _init_campaign(tmp_path, folds=[0, 1])
     manifest = _write_run_manifest(
         tmp_path / "run", campaign, {"synth-a": b"one", "synth-b": b"b"}
     )
@@ -1014,10 +1023,11 @@ def test_reuse_acceptance_distinguishes_checkpoint_hashes(tmp_path: Path) -> Non
         "container_digest": f"sha256:{'c' * 64}",
         "dataset_dvc_md5": "d" * 32,
         "region2vec_dvc_md5": "e" * 32,
-        "hydrated_training_config_sha256": worker.hydrated_training_config_sha256(
+        "hydrated_training_config_sha256": hydrated_training_config_sha256(
             bound, condition="ft-a", fold=0, seed=42
         ),
         "init_checkpoint_sha256": sha,
+        "training_config_identity_version": TRAINING_CONFIG_IDENTITY_VERSION,
     }
 
     assert (

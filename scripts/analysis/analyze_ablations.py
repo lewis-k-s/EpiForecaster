@@ -28,7 +28,7 @@ from evaluation.ablation_probabilistic_analysis import (
     build_probabilistic_campaign_outputs,
     campaign_analysis_spec,
 )
-from scripts.hpo.ablation_worker import (
+from scripts.hpo.campaign import (
     AblationCampaign,
     expected_trial_identities,
     load_campaign,

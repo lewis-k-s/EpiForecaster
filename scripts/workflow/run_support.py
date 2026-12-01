@@ -1564,11 +1564,8 @@ def finalize_ablation(
     from optuna.storages import JournalStorage
     from optuna.storages.journal import JournalFileBackend
 
-    from scripts.hpo.ablation_worker import (
-        bind_pinned_init_checkpoints,
-        is_study_complete,
-        load_campaign,
-    )
+    from scripts.hpo.ablation_worker import is_study_complete
+    from scripts.hpo.campaign import bind_pinned_init_checkpoints, load_campaign
     from evaluation.ablation_probabilistic_analysis import campaign_analysis_spec
 
     config = load_yaml(config_path)

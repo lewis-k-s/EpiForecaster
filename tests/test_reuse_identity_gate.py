@@ -10,6 +10,10 @@ import pytest
 import yaml
 
 from scripts.hpo import ablation_worker as worker
+from scripts.hpo.campaign import (
+    TRAINING_CONFIG_IDENTITY_VERSION,
+    hydrated_training_config_sha256,
+)
 from tests.test_ablation_worker import _write_campaign
 
 BUNDLE = "a" * 64
@@ -41,7 +45,9 @@ def _execution(
     )
 
 
-def _record(campaign: worker.AblationCampaign, **overrides: object) -> dict[str, object]:
+def _record(
+    campaign: worker.AblationCampaign, **overrides: object
+) -> dict[str, object]:
     record: dict[str, object] = {
         "condition": IDENTITY[0],
         "seed": IDENTITY[1],
@@ -51,9 +57,10 @@ def _record(campaign: worker.AblationCampaign, **overrides: object) -> dict[str,
         "container_digest": f"sha256:{CONTAINER}",
         "dataset_dvc_md5": "d" * 32,
         "region2vec_dvc_md5": "e" * 32,
-        "hydrated_training_config_sha256": worker.hydrated_training_config_sha256(
+        "hydrated_training_config_sha256": hydrated_training_config_sha256(
             campaign, condition=IDENTITY[0], fold=0, seed=42
         ),
+        "training_config_identity_version": TRAINING_CONFIG_IDENTITY_VERSION,
     }
     record.update(overrides)
     return record
@@ -89,9 +96,7 @@ def test_matching_record_is_accepted_and_receipt_is_written(tmp_path: Path) -> N
 
     assert identities == {IDENTITY}
     written = json.loads(acceptance.read_text(encoding="utf-8"))
-    assert written["accepted"] == [
-        {"condition": "baseline", "seed": 42, "fold": 0}
-    ]
+    assert written["accepted"] == [{"condition": "baseline", "seed": 42, "fold": 0}]
     assert written["rejected"] == []
 
 
@@ -105,6 +110,14 @@ def test_matching_record_is_accepted_and_receipt_is_written(tmp_path: Path) -> N
         (
             {"hydrated_training_config_sha256": "0" * 64},
             "hydrated_training_config_mismatch",
+        ),
+        (
+            {"training_config_identity_version": 1},
+            "training_config_identity_version_mismatch",
+        ),
+        (
+            {"training_config_identity_version": None},
+            "training_config_identity_version_mismatch",
         ),
         ({"source_bundle_sha256": OTHER_BUNDLE}, "source_bundle_not_allowed"),
         ({"source_bundle_sha256": None}, "source_bundle_not_allowed"),

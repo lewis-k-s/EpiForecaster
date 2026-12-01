@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.hpo.ablation_worker import CAMPAIGN_STAGES, load_campaign
+from scripts.hpo.campaign import CAMPAIGN_STAGES, load_campaign
 
 CAMPAIGNS = sorted(Path("configs/campaigns").glob("*.yaml"))
 

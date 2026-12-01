@@ -5,7 +5,7 @@ import pytest
 from data.preprocess.config import PreprocessingConfig
 from models.configs import EpiForecasterConfig, ObservationHeadConfig
 from training.region2vec_trainer import RegionTrainerConfig
-from scripts.hpo.ablation_worker import build_trial_queue, load_campaign
+from scripts.hpo.campaign import build_trial_queue, load_campaign
 
 
 CONFIG_ROOT = Path("configs")

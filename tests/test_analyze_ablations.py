@@ -27,7 +27,7 @@ from scripts.analysis.analyze_ablations import (
     validate_campaign_outputs,
     validate_campaign_trials,
 )
-from scripts.hpo.ablation_worker import load_campaign
+from scripts.hpo.campaign import load_campaign
 
 
 def _write_run(
