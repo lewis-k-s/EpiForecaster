@@ -96,8 +96,9 @@ Constants with more than one source: the Gamma bounds (`configs.py` and
 
 Done (`refactor/target-table`): one table of target facts,
 `utils/targets.py` (`ObservationTarget`, `TARGETS`, `EVALUATION_TARGETS`).
-It defines each target once: names, reporting cadence, nowcast, anchor and
-latent sources. The collate function, `batch_targets`, the joint loss, the
+It defines each target once: names, reporting cadence, nowcast, whether
+it can be anchored, and permitted latent sources. The default latent sources
+stay in `ObservationHeadConfig`. The collate function, `batch_targets`, the joint loss, the
 config validation, the scorer and exports, GradNorm and the log keys iterate
 over it; this removes the relevant-source sets of `configs.py` and
 `eval_loop.py`. Net production lines: −138. Golden identical. Evaluation

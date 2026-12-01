@@ -1,7 +1,9 @@
 """The four targets and their facts.
 
 Each target is defined here once: its short and canonical names, its reporting
-cadence, its nowcast and anchor, and its latent sources. The batch fields,
+cadence, whether it has a nowcast and can have an anchor, and its permitted
+latent sources. The default latent source is a field of
+``ObservationHeadConfig``, not of this table. The batch fields,
 supervision keys and model output keys follow from the short name.
 
 This module imports nothing from the project, so every package can use it.
@@ -25,9 +27,12 @@ class ObservationTarget:
     cadence_days: int
     # The head forecasts the origin as well as the horizon ([B, H+1]).
     has_nowcast: bool
-    # Forecast locations are relative to the last observed history value.
-    has_anchor: bool
-    default_latent_source: str
+    # The observation head can anchor its forecast locations to the last
+    # observed history value. This is a property of the target, not the
+    # effective anchor state: a head anchors only when this value and
+    # ``ObservationHeadConfig.delta_forecasting`` are both true.
+    anchorable: bool
+    # The latent sources that ``relevant_source_<name>`` can select.
     latent_sources: frozenset[str]
 
     @property
@@ -62,8 +67,7 @@ TARGETS: tuple[ObservationTarget, ...] = (
         canonical_name="wastewater",
         cadence_days=7,
         has_nowcast=True,
-        has_anchor=True,
-        default_latent_source="I",
+        anchorable=True,
         latent_sources=frozenset({"I", "infection_flow"}),
     ),
     ObservationTarget(
@@ -71,8 +75,7 @@ TARGETS: tuple[ObservationTarget, ...] = (
         canonical_name="hospitalizations",
         cadence_days=7,
         has_nowcast=True,
-        has_anchor=True,
-        default_latent_source="hospitalization_flow",
+        anchorable=True,
         latent_sources=frozenset({"hospitalization_flow", "H"}),
     ),
     ObservationTarget(
@@ -80,18 +83,17 @@ TARGETS: tuple[ObservationTarget, ...] = (
         canonical_name="cases",
         cadence_days=1,
         has_nowcast=True,
-        has_anchor=True,
-        default_latent_source="I",
+        anchorable=True,
         latent_sources=frozenset({"I", "infection_flow"}),
     ),
-    # The death flow has no origin step, so deaths have no nowcast and no anchor.
+    # The death flow has no origin step, so deaths have no nowcast and cannot be
+    # anchored.
     ObservationTarget(
         name="deaths",
         canonical_name="deaths",
         cadence_days=1,
         has_nowcast=False,
-        has_anchor=False,
-        default_latent_source="death_flow",
+        anchorable=False,
         latent_sources=frozenset({"death_flow", "D"}),
     ),
 )

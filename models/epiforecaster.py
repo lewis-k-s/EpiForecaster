@@ -206,7 +206,8 @@ class EpiForecaster(nn.Module):
             mechanistic_enabled="ww"
             not in observation_heads.mechanistic_disabled_heads,
             strict=self.strict,
-            delta_forecasting=observation_heads.delta_forecasting,
+            delta_forecasting=observation_heads.delta_forecasting
+            and TARGETS_BY_NAME["ww"].anchorable,
             anchor_mode=observation_heads.anchor_mode,
             kernel_mlp=observation_heads.kernel_mlp_ww,
             distribution_scale_init=observation_heads.distribution_scale_init,
@@ -228,7 +229,8 @@ class EpiForecaster(nn.Module):
             residual_enabled="hosp" not in observation_heads.residual_disabled_heads,
             mechanistic_enabled="hosp"
             not in observation_heads.mechanistic_disabled_heads,
-            delta_forecasting=observation_heads.delta_forecasting,
+            delta_forecasting=observation_heads.delta_forecasting
+            and TARGETS_BY_NAME["hosp"].anchorable,
             anchor_mode=observation_heads.anchor_mode,
             kernel_mlp=observation_heads.kernel_mlp_hosp,
             distribution_scale_init=observation_heads.distribution_scale_init,
@@ -252,7 +254,8 @@ class EpiForecaster(nn.Module):
             residual_enabled="cases" not in observation_heads.residual_disabled_heads,
             mechanistic_enabled="cases"
             not in observation_heads.mechanistic_disabled_heads,
-            delta_forecasting=observation_heads.delta_forecasting,
+            delta_forecasting=observation_heads.delta_forecasting
+            and TARGETS_BY_NAME["cases"].anchorable,
             anchor_mode=observation_heads.anchor_mode,
             kernel_mlp=observation_heads.kernel_mlp_cases,
             distribution_scale_init=observation_heads.distribution_scale_init,
@@ -276,7 +279,8 @@ class EpiForecaster(nn.Module):
             residual_enabled="deaths" not in observation_heads.residual_disabled_heads,
             mechanistic_enabled="deaths"
             not in observation_heads.mechanistic_disabled_heads,
-            delta_forecasting=TARGETS_BY_NAME["deaths"].has_anchor,
+            delta_forecasting=observation_heads.delta_forecasting
+            and TARGETS_BY_NAME["deaths"].anchorable,
             anchor_mode="disabled",
             kernel_mlp=observation_heads.kernel_mlp_deaths,
             distribution_scale_init=observation_heads.distribution_scale_init,

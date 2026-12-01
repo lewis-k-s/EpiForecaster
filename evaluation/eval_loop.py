@@ -44,7 +44,7 @@ from evaluation.target_scoring import (
 )
 from evaluation.selection_scores import compute_validation_selection_score
 from models.checkpoint_restore import load_model_from_checkpoint
-from models.configs import EpiForecasterConfig
+from models.configs import EpiForecasterConfig, ObservationHeadConfig
 from models.epiforecaster import EpiForecaster
 from models.observation_heads import DelayKernel, SheddingConvolution
 from utils.device import (
@@ -87,9 +87,7 @@ def _resolve_relevant_source_mapping(
     relevant_source_mapping: dict[str, str] | None,
 ) -> dict[str, str]:
     if relevant_source_mapping is None:
-        return {
-            target.name: target.default_latent_source for target in EVALUATION_TARGETS
-        }
+        return ObservationHeadConfig().relevant_source_mapping()
 
     expected_heads = set(_EVALUATION_HEADS)
     actual_heads = set(relevant_source_mapping)

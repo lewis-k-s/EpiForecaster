@@ -11,9 +11,17 @@ import torch
 
 from data.epi_batch import collate_epiforecaster_batch
 from evaluation.granular_export import GranularEvalWriter
-from evaluation.losses import JointInferenceLoss
+from evaluation.eval_loop import _resolve_relevant_source_mapping
+from evaluation.losses import JointInferenceLoss, get_loss_from_config
 from evaluation.target_scoring import TargetScorer, build_target_forecast
-from models.configs import DataConfig, ObservationHeadConfig
+from models.configs import (
+    DataConfig,
+    JointLossConfig,
+    LossConfig,
+    ModelVariant,
+    ObservationHeadConfig,
+    SIRPhysicsConfig,
+)
 from models.epiforecaster import EpiForecaster
 from training.gradnorm import GradNormController
 from utils.targets import (
@@ -21,6 +29,7 @@ from utils.targets import (
     TARGET_NAMES,
     TARGETS,
     TARGETS_BY_CANONICAL_NAME,
+    TARGETS_BY_NAME,
 )
 
 pytestmark = pytest.mark.epiforecaster
@@ -83,8 +92,7 @@ def test_table_names_are_unique_and_orders_agree() -> None:
     # GradNorm task order is saved in checkpoints.
     assert GradNormController.task_names == TARGET_NAMES
     for target in TARGETS:
-        assert target.default_latent_source in target.latent_sources
-        assert target.has_anchor <= target.has_nowcast
+        assert target.anchorable <= target.has_nowcast
 
 
 def test_config_reads_cadence_and_latent_sources_from_table() -> None:
@@ -92,10 +100,12 @@ def test_config_reads_cadence_and_latent_sources_from_table() -> None:
     counts = history.resolve_min_history_observed_map(input_window_length=14)
     for target in TARGETS:
         assert counts[target.canonical_name] == 14 // target.cadence_days
-    heads = ObservationHeadConfig()
-    assert heads.relevant_source_mapping() == {
-        target.name: target.default_latent_source for target in EVALUATION_TARGETS
-    }
+    defaults = ObservationHeadConfig().relevant_source_mapping()
+    assert list(defaults) == [target.name for target in EVALUATION_TARGETS]
+    for name, source in defaults.items():
+        assert source in TARGETS_BY_NAME[name].latent_sources
+    # Evaluation without a model config uses the config defaults.
+    assert _resolve_relevant_source_mapping(None) == defaults
     with pytest.raises(ValueError, match="relevant_source_deaths"):
         ObservationHeadConfig(relevant_source_deaths="I")
 
@@ -129,7 +139,9 @@ def test_item_to_scored_row_uses_table_names(tmp_path: Path) -> None:
             targets=targets,
             supervision=supervision[target.name],
             criterion=criterion,
-            latent_source=target.default_latent_source,
+            latent_source=ObservationHeadConfig().relevant_source_mapping()[
+                target.name
+            ],
             horizon=_H,
         )
         assert forecast is not None
@@ -162,3 +174,32 @@ def test_loss_rejects_unknown_target_names() -> None:
         JointInferenceLoss(disabled_targets=("hospitalizations",))
     with pytest.raises(ValueError, match="min_horizon_observed"):
         JointInferenceLoss(min_horizon_observed={"wastewater": 2})
+
+
+@pytest.mark.parametrize("delta_forecasting", [True, False])
+def test_observation_head_anchors_only_when_target_is_anchorable(
+    delta_forecasting: bool,
+) -> None:
+    model = EpiForecaster(
+        variant_type=ModelVariant(
+            cases=True, mobility=False, regions=False, biomarkers=False
+        ),
+        sir_physics=SIRPhysicsConfig(),
+        observation_heads=ObservationHeadConfig(delta_forecasting=delta_forecasting),
+        temporal_input_dim=9,
+        forecast_horizon=_H,
+        sequence_length=8,
+        head_d_model=16,
+    )
+    for target in TARGETS:
+        head = getattr(model, f"{target.name}_head")
+        assert head.delta_forecasting == (delta_forecasting and target.anchorable)
+
+
+@pytest.mark.parametrize("disabled", TARGET_NAMES)
+def test_disable_flag_disables_only_its_target(disabled: str) -> None:
+    joint = JointLossConfig(**{f"disable_{disabled}": True})
+    criterion = get_loss_from_config(
+        LossConfig(joint=joint), observation_heads_config=ObservationHeadConfig()
+    )
+    assert criterion.disabled_targets == frozenset({disabled})

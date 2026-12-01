@@ -80,12 +80,12 @@ def get_loss_from_config(
         )
         min_history_obs = {t.name: history_counts[t.canonical_name] for t in TARGETS}
         min_horizon_obs = {t.name: horizon_counts[t.canonical_name] for t in TARGETS}
-    disabled_flags = (
-        joint_cfg.disable_ww,
-        joint_cfg.disable_hosp,
-        joint_cfg.disable_cases,
-        joint_cfg.disable_deaths,
-    )
+    disabled_flags = {
+        "ww": joint_cfg.disable_ww,
+        "hosp": joint_cfg.disable_hosp,
+        "cases": joint_cfg.disable_cases,
+        "deaths": joint_cfg.disable_deaths,
+    }
 
     return JointInferenceLoss(
         observation_loss=joint_cfg.observation_loss,
@@ -104,11 +104,7 @@ def get_loss_from_config(
         history_reconstruction_weight=joint_cfg.history_reconstruction_weight,
         residual_penalty_weight=joint_cfg.residual_penalty_weight,
         beta_smoothness_weight=joint_cfg.beta_smoothness_weight,
-        disabled_targets=[
-            name
-            for name, disabled in zip(TARGET_NAMES, disabled_flags, strict=True)
-            if disabled
-        ],
+        disabled_targets=[name for name in TARGET_NAMES if disabled_flags[name]],
         mask_input_ww=joint_cfg.mask_input_ww,
         mask_input_hosp=joint_cfg.mask_input_hosp,
         mask_input_cases=joint_cfg.mask_input_cases,
