@@ -79,9 +79,7 @@ def test_fit_cases_excludes_later_labels_and_held_out_nodes(
 def test_research_evaluation_publishes_complete_attempt_and_restores(
     monkeypatch, tmp_path, config, fail
 ):
-    workflow = yaml.safe_load(
-        Path("workflow/config/mn5_train.yaml").read_text()
-    )
+    workflow = yaml.safe_load(Path("workflow/config/mn5_train.yaml").read_text())
     workflow["evaluation"].update(
         enabled=True, split="val", granular=True, research_outputs=True, overrides=[]
     )
@@ -91,7 +89,7 @@ def test_research_evaluation_publishes_complete_attempt_and_restores(
     workflow_path = root / "config.yaml"
     workflow_path.write_text(yaml.safe_dump(workflow))
     checkpoint = root / "best_model.pt"
-    torch.save({"config": config.to_dict()}, checkpoint)
+    torch.save({"model_state_dict": {}, "config": config.to_dict()}, checkpoint)
     calls = []
 
     def evaluate(checkpoint_path, output, split, overrides, granular):
@@ -145,9 +143,7 @@ def test_research_evaluation_publishes_complete_attempt_and_restores(
     "change", [dict(research_outputs="yes"), dict(split="test"), dict(granular=False)]
 )
 def test_research_workflow_rejects_incomplete_contract(change):
-    workflow = yaml.safe_load(
-        Path("workflow/config/mn5_train.yaml").read_text()
-    )
+    workflow = yaml.safe_load(Path("workflow/config/mn5_train.yaml").read_text())
     workflow["evaluation"].update(split="val", granular=True, research_outputs=True)
     workflow["evaluation"].update(change)
     with pytest.raises(ValueError):
