@@ -133,7 +133,6 @@ def test_eval_cli_granular_flag_enables_auto_granular_output(
         output_dir / "test_node_metrics_per_head.csv"
     )
     assert eval_kwargs["granular_output_path"] == output_dir / "test_granular.parquet"
-    assert eval_kwargs["granular_eval_format"] is None
     assert "output.write_granular_eval=true" in eval_kwargs["overrides"]
 
 
@@ -386,7 +385,7 @@ def test_eval_cli_granular_window_selection_uses_generated_granular_output(
         "evaluation.selection.select_windows_by_loss", fake_select_windows_by_loss
     )
     monkeypatch.setattr(
-        "evaluation.epiforecaster_eval.generate_forecast_plots",
+        "plotting.forecast_plots.generate_forecast_plots",
         fake_generate_forecast_plots,
     )
     monkeypatch.setattr(

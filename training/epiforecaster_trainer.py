@@ -31,15 +31,14 @@ from torch.profiler import (
 )
 from torch.utils.data import ConcatDataset, DataLoader
 
-from data.crossval_manifest import load_manifest_region_sets
 from data.dataset_factory import build_datasets
 from data.epi_batch import EpiBatch
 from evaluation.aggregate_export import (
     write_evaluation_summary,
     write_main_model_aggregate_csvs,
 )
-from evaluation.eval_loop import evaluate_loader
-from evaluation.losses import JointInferenceLoss, get_loss_from_config
+from evaluation.eval_loop import evaluate_split
+from evaluation.losses import JointInferenceLoss, build_criterion
 from evaluation.selection_scores import compute_validation_selection_score
 from models.checkpoint_restore import (
     build_model,
@@ -310,8 +309,8 @@ class EpiForecasterTrainer:
             eta_min=training.min_learning_rate,
             epochs=training.epochs,
         )
-        self.criterion: JointInferenceLoss = get_loss_from_config(
-            training.loss,
+        self.criterion: JointInferenceLoss = build_criterion(
+            config,
             latent_scales=(
                 None
                 if self.latent_scale_state is None
@@ -320,10 +319,6 @@ class EpiForecasterTrainer:
                     for name, value in self.latent_scale_state.scales.items()
                 }
             ),
-            data_config=config.data,
-            observation_heads_config=config.model.observation_heads,
-            input_window_length=config.model.input_window_length,
-            forecast_horizon=config.model.forecast_horizon,
         )
         self.gradnorm: GradNormWeighting | None = (
             GradNormWeighting(training.loss.joint, self.device)
@@ -1500,54 +1495,22 @@ class EpiForecasterTrainer:
         loader: DataLoader,
         split_name: str,
         *,
-        write_granular: bool | None = None,
+        write_granular: bool = False,
         checkpoint_path: Path | None = None,
     ) -> tuple[float, dict[str, Any], dict[str, dict[int, float]]]:
         """Evaluate one split; returns the loss, the metrics and the node MAE."""
-        output = self.config.output
-        training = self.config.training
         split = split_name.lower()
-        granular_path = None
-        if output.write_granular_eval and write_granular is not False:
-            granular_path = (
-                self._require_run_dir()
-                / output.resolve_granular_eval_filename(split=split_name)
-            )
-        eval_loss, eval_metrics, node_mae = evaluate_loader(
-            model=self.model,
-            loader=loader,
+        eval_loss, eval_metrics, node_mae = evaluate_split(
+            self.config,
+            self.model,
+            loader,
+            split=split,
             criterion=self.criterion,
-            horizon=self.config.model.forecast_horizon,
-            device=self.device,
             region_embeddings=self.region_embeddings,
-            split_name=split_name,
-            max_batches=training.max_batches,
-            granular_output_path=granular_path,
-            granular_eval_format=output.granular_eval_format,
+            checkpoint=checkpoint_path,
+            run_dir=self._require_run_dir() if write_granular else None,
             latent_information=split == "test",
-            region_sets=(
-                load_manifest_region_sets(Path(training.crossval_manifest_path))
-                if split == "test" and training.crossval_manifest_path
-                else None
-            ),
-            relevant_source_mapping=(
-                self.config.model.observation_heads.relevant_source_mapping()
-            ),
-            granular_metadata={
-                "batch_size": loader.batch_size,
-                "checkpoint_path": checkpoint_path,
-                "config_path": self.experiment_dir / "config.yaml"
-                if self.experiment_dir is not None
-                else None,
-                "forecast_horizon": int(self.config.model.forecast_horizon),
-                "input_window_length": int(self.config.model.input_window_length),
-                "max_batches": training.max_batches,
-                "model_experiment_name": output.experiment_name,
-                "overrides": [],
-                "run_dir": self.experiment_dir,
-                "split": split,
-                "window_stride": int(self.config.data.window_stride),
-            },
+            max_batches=self.config.training.max_batches,
         )
         # Each evaluation pass leaves about 1 GiB of free segments that the
         # caching allocator does not reuse. This frees only this process's

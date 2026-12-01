@@ -549,11 +549,9 @@ def eval_epiforecaster(
         logging.getLogger("zarr").setLevel(logging.WARNING)
         logging.getLogger("numcodecs").setLevel(logging.WARNING)
 
-        from evaluation.epiforecaster_eval import (
-            eval_checkpoint,
-            select_nodes_by_loss,
-            generate_forecast_plots,
-        )
+        from evaluation.eval_loop import eval_checkpoint
+        from evaluation.selection import select_nodes_by_loss
+        from plotting.forecast_plots import generate_forecast_plots
 
         # Step 1: Evaluate (with config overrides if provided)
         eval_result = eval_checkpoint(
@@ -564,7 +562,6 @@ def eval_epiforecaster(
             node_metrics_csv_path=node_metrics_csv,
             per_head_node_metrics_csv_path=per_head_node_metrics_csv,
             granular_output_path=granular_csv,
-            granular_eval_format=None,
             batch_size=eval_batch_size,
             node_metrics_target=node_metric_target,
         )
@@ -1043,18 +1040,16 @@ def plot_forecasts(
         logging.getLogger("zarr").setLevel(logging.WARNING)
         logging.getLogger("numcodecs").setLevel(logging.WARNING)
 
-        from evaluation.epiforecaster_eval import (
-            build_loader_from_config,
-            evaluate_loader,
-            generate_forecast_plots,
-            select_nodes_by_loss,
-        )
+        from evaluation.eval_loop import evaluate_split
+        from evaluation.loaders import build_loader_from_config
+        from evaluation.selection import select_nodes_by_loss
+        from plotting.forecast_plots import generate_forecast_plots
         from evaluation.selection import (
             load_window_selection_specs_from_granular,
             select_windows_by_loss,
             select_worst_windows_by_loss,
         )
-        from evaluation.losses import get_loss_from_config
+        from evaluation.losses import build_criterion
         from data.latent_supervision import latent_scales_from_checkpoint
         from models.checkpoint_restore import load_model_from_checkpoint
 
@@ -1079,26 +1074,16 @@ def plot_forecasts(
         window_groups = None
         if strategy in ("quartile", "best", "worst"):
             click.echo(f"Running mini-eval for {strategy} selection...")
-            criterion = get_loss_from_config(
-                config.training.loss,
-                latent_scales=latent_scales_from_checkpoint(loaded_checkpoint),
-                data_config=config.data,
-                observation_heads_config=config.model.observation_heads,
-                input_window_length=config.model.input_window_length,
-                forecast_horizon=config.model.forecast_horizon,
-            )
-            _, _, node_mae_by_target = evaluate_loader(
-                model=model,
-                loader=loader,
-                criterion=criterion,
-                horizon=config.model.forecast_horizon,
-                device=next(model.parameters()).device,
-                region_embeddings=region_embeddings,
-                split_name=split.capitalize(),
-                node_metrics_target=node_metric_target,
-                relevant_source_mapping=(
-                    config.model.observation_heads.relevant_source_mapping()
+            _, _, node_mae_by_target = evaluate_split(
+                config,
+                model,
+                loader,
+                split=split,
+                criterion=build_criterion(
+                    config, latent_scales_from_checkpoint(loaded_checkpoint)
                 ),
+                region_embeddings=region_embeddings,
+                node_metrics_target=node_metric_target,
             )
 
         if strategy == "random":

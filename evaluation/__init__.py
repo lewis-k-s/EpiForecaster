@@ -9,7 +9,6 @@ Key submodules:
 - loaders: Model and data loader construction
 - selection: Node selection utilities
 - eval_loop: Core evaluation loop implementation
-- epiforecaster_eval: High-level evaluation pipelines
 """
 
 # Core evaluation components
@@ -23,19 +22,9 @@ from evaluation.selection import (
 )
 
 
-# High-level pipeline and plotting imports are lazy.  Plotting imports
-# ``evaluation.metrics`` and must not re-enter this package while initializing.
+# The plotting import is lazy.  Plotting imports ``evaluation.metrics`` and
+# must not re-enter this package while initializing.
 def __getattr__(name: str):
-    if name in {"evaluate_checkpoint_topk_forecasts", "plot_forecasts_from_csv"}:
-        from evaluation.epiforecaster_eval import (
-            evaluate_checkpoint_topk_forecasts,
-            plot_forecasts_from_csv,
-        )
-
-        return {
-            "evaluate_checkpoint_topk_forecasts": evaluate_checkpoint_topk_forecasts,
-            "plot_forecasts_from_csv": plot_forecasts_from_csv,
-        }[name]
     if name == "generate_forecast_plots":
         from plotting.forecast_plots import generate_forecast_plots
 
@@ -55,7 +44,5 @@ __all__ = [
     "evaluate_loader",
     # High-level pipelines
     "eval_checkpoint",
-    "evaluate_checkpoint_topk_forecasts",
     "generate_forecast_plots",
-    "plot_forecasts_from_csv",
 ]

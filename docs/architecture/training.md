@@ -24,7 +24,7 @@ the codebase-design skill.
      `TrainingProgress` and the checkpoint state.
 3. Epoch loop (`_run_training`):
    - `_train_epoch`;
-   - validation through `evaluation.eval_loop.evaluate_loader`;
+   - validation through `evaluation.eval_loop.evaluate_split`;
    - `TrainingProgress.observe_validation`, `record_epoch` and
      `observe_crps`;
    - checkpoints through `CheckpointStore`.
@@ -44,7 +44,8 @@ the codebase-design skill.
 | `EpiForecasterTrainer(...).run()` and the result keys | CLI, HPO worker, ablation worker | trainer |
 | checkpoint payload | trainer | `checkpoint_restore`, `run_support evaluate-best`, a resume |
 | `training_dynamics.jsonl` and manifest | trainer | `analyze_training_dynamics`, workflow evidence |
-| `evaluate_loader(...)` | trainer, `eval_checkpoint`, CLI | `TargetScorer`, granular export |
+| `evaluate_split(config, model, loader, ...)` and `build_criterion(config, latent_scales)` | trainer, `eval_checkpoint`, CLI | `evaluate_loader`, `TargetScorer`, granular export |
+| `EpiDataset.window_coordinates` and `window_index` | evaluation loop, baseline evaluation, forecast plots | dataset |
 
 ## Deep modules
 
@@ -81,7 +82,7 @@ its files were then removed; check out `1a4c94c` to run it again.
 | # | Candidate | Strength | Est. net lines | Risk |
 |---|---|---|---|---|
 | 1 | ~~Trainer split~~: done, the trainer has 1,685 lines (was 3,489), −534 production lines, golden identical | Done | −534 | none |
-| 2 | One evaluation entry point from config: `evaluate_split(config, model, loader, *, split, checkpoint, out_dir)` and `build_criterion(config, latent_scales)`. The trainer, `eval_checkpoint`, the CLI, `epiforecaster_eval` and `baseline_eval` each build the granular metadata, the region sets and the criterion in their own code | Strong | −80 | low |
+| 2 | ~~One evaluation entry point from config~~: done. `evaluate_split` owns the region sets, the latent sources and the granular metadata (now with the fold and the fold manifest SHA-256); `build_criterion` replaces five copies of the criterion arguments; `epiforecaster_eval.py` is deleted. −301 production lines (−300 of them the dead module), golden identical except the new metadata keys | Done | −301 | none |
 | 3 | `models/observation_heads.py`: delete the unused loss classes (lines 1721-1996, only re-exported) | Strong | −275 | none |
 | 4 | `observation_heads.py`: one kernel module for `DelayKernel` and `SheddingConvolution`, and one shared head core for the clinical and wastewater heads | Strong | −380 | medium (checkpoint keys) |
 | 5 | `scripts/hpo/ablation_worker.py`: one `trial_config(campaign, cell, ...)`; today the identity hash and the trained config are built in two ways. `_deep_merge` is defined twice, and the second definition shadows the first | Strong (correctness) | −60 | medium (reuse receipts) |

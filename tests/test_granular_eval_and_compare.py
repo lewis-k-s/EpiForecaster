@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -12,23 +13,27 @@ import torch
 
 import dataviz.granular_comparison as granular_comparison_module
 import evaluation.eval_loop as eval_loop_module
+from data.epi_dataset import WindowCoordinates
 from dataviz.granular_comparison import compare_granular_csvs
-from evaluation.eval_loop import eval_checkpoint, evaluate_loader
+from evaluation.eval_loop import eval_checkpoint, evaluate_loader, evaluate_split
 from evaluation.losses import JointInferenceLoss
-from models.configs import ObservationHeadConfig
+from models.configs import ObservationHeadConfig, OutputConfig, TrainingParams
 from models.observation_heads import ClinicalObservationHead, WastewaterObservationHead
+from tests.dataset_test_helpers import make_epi_config
 from tests.eval_test_helpers import make_granular_row, write_granular_fixture
 
 
 class _DummyDataset:
     def __init__(self) -> None:
-        self._temporal_coords = list(pd.date_range("2024-01-01", periods=8, freq="D"))
+        self.window_coordinates = WindowCoordinates(
+            dates=list(pd.date_range("2024-01-01", periods=8, freq="D")),
+            region_ids=["08001", "08002"],
+            region_labels=["Region A", "08002"],
+            region_name_source=Path("/tmp/regions.geojson"),
+            run_id="real",
+        )
         self.aligned_data_path = Path("/tmp/dummy-dataset.zarr")
-        self._region_ids = ["08001", "08002"]
-        self._region_labels = ["Region A", "08002"]
-        self._region_name_source = Path("/tmp/regions.geojson")
         self.run_id = "real"
-        self._run_id_value = "real"
         self.node_static_covariates = {"Pop": torch.tensor([1000.0, 10000.0])}
 
     def __len__(self) -> int:
@@ -360,11 +365,6 @@ def test_evaluate_loader_writes_granular_parquet_without_changing_metrics(
     assert meta["max_batches"] == 50
     assert meta["region_name_source"] == "/tmp/regions.geojson"
     assert meta["run_id"] == "real"
-    assert "training_seed" in meta.index
-    assert "node_split_strategy" in meta.index
-    assert "node_split_population_bins" in meta.index
-    assert "val_split" in meta.index
-    assert "test_split" in meta.index
     assert meta["relevant_source_mapping"] == {
         "hosp": "hospitalization_flow",
         "ww": "I",
@@ -555,6 +555,127 @@ def test_evaluate_loader_logs_batch_context_on_failure(
     )
 
 
+_FOLD_KEYS = {
+    "crossval_fold_index",
+    "crossval_num_folds",
+    "crossval_holdout_role",
+    "crossval_region_set",
+    "crossval_manifest_path",
+    "crossval_manifest_sha256",
+}
+
+
+def _evaluate_split_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    training: TrainingParams,
+    *,
+    split: str = "Test",
+) -> dict[str, object]:
+    config = make_epi_config(tmp_path / "dataset.zarr")
+    config.training = training
+    config.output = OutputConfig(
+        log_dir=str(tmp_path), experiment_name="folds", write_granular_eval=True
+    )
+    captured: dict[str, object] = {}
+
+    def _fake_evaluate_loader(**kwargs):  # noqa: ANN001
+        captured.update(kwargs)
+        return 0.0, {}, {}
+
+    monkeypatch.setattr(eval_loop_module, "evaluate_loader", _fake_evaluate_loader)
+    run_dir = tmp_path / "run"
+    loader = SimpleNamespace(
+        dataset=_DummyDataset(),
+        batch_size=4,
+        num_workers=0,
+        prefetch_factor=None,
+        pin_memory=False,
+    )
+    evaluate_split(
+        config,
+        _DummyModel(),
+        loader,  # type: ignore[arg-type]
+        split=split,
+        criterion=JointInferenceLoss(obs_weight_sum=4.0, latent_total_weight=0.0),
+        region_embeddings=None,
+        checkpoint=run_dir / "checkpoints" / "best_model.pt",
+        run_dir=run_dir,
+    )
+    return captured
+
+
+def test_evaluate_split_records_fold_and_manifest_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "region_sets": {"base": ["08001"]},
+                "folds": [{"fold_index": 0, "region_ids": ["08001", "08002"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    kwargs = _evaluate_split_kwargs(
+        monkeypatch,
+        tmp_path,
+        TrainingParams(
+            node_split_strategy="crossval",
+            crossval_enabled=True,
+            crossval_num_folds=5,
+            crossval_fold_index=2,
+            crossval_manifest_path=str(manifest),
+        ),
+    )
+
+    assert kwargs["split_name"] == "Test"
+    assert kwargs["granular_output_path"] == tmp_path / "run" / "test_granular.parquet"
+    assert kwargs["granular_eval_format"] == "parquet"
+    assert kwargs["region_sets"] == {"base": frozenset({"08001"})}
+    metadata = kwargs["granular_metadata"]
+    assert isinstance(metadata, dict)
+    assert {key: metadata[key] for key in _FOLD_KEYS} == {
+        "crossval_fold_index": 2,
+        "crossval_num_folds": 5,
+        "crossval_holdout_role": "test",
+        "crossval_region_set": None,
+        "crossval_manifest_path": str(manifest),
+        "crossval_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+    }
+    assert metadata["config_path"] == tmp_path / "run" / "config.yaml"
+    assert metadata["split"] == "test"
+
+
+@pytest.mark.parametrize(
+    "training",
+    [
+        TrainingParams(),
+        TrainingParams(node_split_strategy="stratified", crossval_enabled=True),
+        TrainingParams(
+            split_strategy="time",
+            crossval_enabled=True,
+            train_end_date="2020-01-02",
+            val_end_date="2020-01-03",
+        ),
+    ],
+    ids=["random", "stratified", "time"],
+)
+def test_evaluate_split_omits_fold_without_cross_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    training: TrainingParams,
+) -> None:
+    kwargs = _evaluate_split_kwargs(monkeypatch, tmp_path, training)
+
+    metadata = kwargs["granular_metadata"]
+    assert isinstance(metadata, dict)
+    assert not _FOLD_KEYS & metadata.keys()
+    assert kwargs["region_sets"] is None
+
+
 def test_eval_checkpoint_threads_eval_overrides_to_loader_and_evaluator(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -586,6 +707,8 @@ def test_eval_checkpoint_threads_eval_overrides_to_loader_and_evaluator(
             prefetch_factor=4,
             pin_memory=True,
             crossval_manifest_path=None,
+            split_strategy="node",
+            crossval_enabled=False,
         ),
     )
     dataset = _DummyDataset()
@@ -624,7 +747,7 @@ def test_eval_checkpoint_threads_eval_overrides_to_loader_and_evaluator(
         }
         return loader, None
 
-    def _fake_get_loss_from_config(*args, **kwargs):  # noqa: ANN001
+    def _fake_build_criterion(*args, **kwargs):  # noqa: ANN001
         return SimpleNamespace()
 
     def _fake_evaluate_loader(**kwargs):  # noqa: ANN001
@@ -643,8 +766,8 @@ def test_eval_checkpoint_threads_eval_overrides_to_loader_and_evaluator(
     )
     monkeypatch.setattr(
         eval_loop_module,
-        "get_loss_from_config",
-        _fake_get_loss_from_config,
+        "build_criterion",
+        _fake_build_criterion,
     )
     monkeypatch.setattr(eval_loop_module, "evaluate_loader", _fake_evaluate_loader)
 

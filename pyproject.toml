@@ -157,8 +157,6 @@ exclude = [
   # Tests and scripts have various type issues that are not critical
   "**/tests/**",
   "**/scripts/**",
-  # Evaluation has torch.utils.data.Dataset protocol issues
-  "**/evaluation/epiforecaster_eval.py",
 ]
 pythonVersion = "3.13"
 typeCheckingMode = "basic"

@@ -16,6 +16,7 @@ from evaluation.distribution_scores import (
 
 from models.configs import (
     DataConfig,
+    EpiForecasterConfig,
     JointLossConfig,
     LossConfig,
     ObservationHeadConfig,
@@ -30,6 +31,25 @@ _LOSS_VALUE_CLAMP = 1.0e6
 _RMSE_EPS = 1.0e-8
 _LOG_TWO_PI = math.log(2.0 * math.pi)
 _INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
+
+
+def build_criterion(
+    config: EpiForecasterConfig,
+    latent_scales: dict[str, float] | None = None,
+) -> JointInferenceLoss:
+    """Build the criterion of a training or an evaluation from its config.
+
+    ``latent_scales`` are the fitted latent scales of the training, from the
+    trainer or from its checkpoint.
+    """
+    return get_loss_from_config(
+        config.training.loss,
+        latent_scales=latent_scales,
+        data_config=config.data,
+        observation_heads_config=config.model.observation_heads,
+        input_window_length=config.model.input_window_length,
+        forecast_horizon=config.model.forecast_horizon,
+    )
 
 
 def get_loss_from_config(

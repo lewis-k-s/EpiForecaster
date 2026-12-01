@@ -77,14 +77,12 @@ def install_eval_cli_harness(
     monkeypatch.setattr(
         "utils.run_discovery.extract_run_from_checkpoint_path", lambda _path: None
     )
+    monkeypatch.setattr("evaluation.eval_loop.eval_checkpoint", fake_eval_checkpoint)
     monkeypatch.setattr(
-        "evaluation.epiforecaster_eval.eval_checkpoint", fake_eval_checkpoint
+        "evaluation.selection.select_nodes_by_loss", fake_select_nodes_by_loss
     )
     monkeypatch.setattr(
-        "evaluation.epiforecaster_eval.select_nodes_by_loss", fake_select_nodes_by_loss
-    )
-    monkeypatch.setattr(
-        "evaluation.epiforecaster_eval.generate_forecast_plots",
+        "plotting.forecast_plots.generate_forecast_plots",
         fake_generate_forecast_plots,
     )
     monkeypatch.setattr(
@@ -121,7 +119,7 @@ def install_plot_forecast_harness(
         ),
     )
     monkeypatch.setattr(
-        "evaluation.epiforecaster_eval.build_loader_from_config",
+        "evaluation.loaders.build_loader_from_config",
         lambda config, split, device="auto": (
             SimpleNamespace(
                 dataset=type(
@@ -142,7 +140,7 @@ def install_plot_forecast_harness(
         lambda **kwargs: {group_name: kwargs["window_specs"]},
     )
     monkeypatch.setattr(
-        "evaluation.epiforecaster_eval.generate_forecast_plots",
+        "plotting.forecast_plots.generate_forecast_plots",
         lambda **kwargs: captured.setdefault("generate_forecast_plots_kwargs", kwargs),
     )
 
