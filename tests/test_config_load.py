@@ -141,6 +141,17 @@ def test_load_config_rejects_unknown_keys(tmp_path):
 
 
 @pytest.mark.epiforecaster
+def test_load_config_names_an_unknown_top_level_key(tmp_path):
+    """An unknown top-level YAML key is an error that names the key."""
+    raw = yaml.safe_load(Path(BASE_LOCAL_CONFIG).read_text())
+    raw["not_a_config_block"] = {"value": 1}
+    path = tmp_path / "unknown_top_level.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(errors.ConfigKeyError, match="not_a_config_block"):
+        EpiForecasterConfig.load(path)
+
+
+@pytest.mark.epiforecaster
 def test_load_config_promotes_model_params_overrides():
     """A ``model.params.*`` override sets the promoted model field."""
     cfg = EpiForecasterConfig.load(

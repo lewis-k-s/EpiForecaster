@@ -1412,20 +1412,20 @@ def evaluate_research_model(
     checkpoint_path: Path,
 ) -> Path:
     """Evaluate development roles and publish one complete research attempt."""
-    import torch
     from data.research_roles import load_role_manifest
     from evaluation.research_pipeline import write_research_outputs
-    from models.checkpoint_restore import Checkpoint
+    from models.checkpoint_restore import read_checkpoint
+    from models.configs import EpiForecasterConfig
 
     workflow_config = load_yaml(config_path)
     validate_workflow_contract(workflow_config)
     evaluation = workflow_config["evaluation"]
     overrides = [str(value) for value in evaluation.get("overrides", [])]
-    saved = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    checkpoint = Checkpoint(path=checkpoint_path, payload=saved)
-    original_joint = checkpoint.config().training.loss.joint
-    config = checkpoint.config(overrides)
-    if config.training.loss.joint != original_joint:
+    # Decode the checkpoint config once, then apply the overrides to the
+    # decoded config. Each obsolete-key warning thus appears once.
+    trained = read_checkpoint(checkpoint_path).config()
+    config = EpiForecasterConfig.from_dict(trained.to_dict(), overrides=overrides)
+    if config.training.loss.joint != trained.training.loss.joint:
         raise ValueError(
             "Research evaluation cannot change the trained observation objective"
         )
