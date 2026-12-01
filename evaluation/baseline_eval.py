@@ -5,16 +5,14 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from statistics import NormalDist
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import torch
-from scipy.special import ndtr
 
+from data.crossval_manifest import load_manifest_region_sets
 from data.epi_dataset import EpiDataset
-from evaluation.distribution_scores import TARGET_LOWER_BOUND
 from evaluation.baseline_models import (
     BaselinePredictionResult,
     predict_with_exponential_smoothing_fallback,
@@ -25,20 +23,22 @@ from evaluation.baseline_models import (
     predict_with_var_fallback,
     predict_with_varmax_fallback,
 )
-from evaluation.losses import get_loss_from_config
+from evaluation.losses import JointInferenceLoss, get_loss_from_config
 from evaluation.epiforecaster_eval import (
     build_loader_from_config,
 )
 from evaluation.granular_export import (
     GRANULAR_FIELDNAMES,
     _format_temporal_coord,
+    _granular_columns_from_batch,
     write_granular_metadata_sidecar,
 )
+from evaluation.metrics import interval_level_name
+from evaluation.target_scoring import TargetForecast, TargetScorer, region_set_members
 from models.configs import EpiForecasterConfig
 
 logger = logging.getLogger(__name__)
 
-_WEEKLY_CADENCE_DAYS = 7
 _BASELINE_PROGRESS_LOG_BATCH_INTERVAL = 10
 _BASELINE_PROGRESS_LOG_TIME_INTERVAL_SEC = 30.0
 
@@ -103,28 +103,15 @@ _DEFAULT_ALL_BASELINE_MODELS = [
     "sarimax_normal",
     "varmax",
 ]
-_SAME_SLICE_BASELINE_SCHEMA_VERSION = "2"
+_SAME_SLICE_BASELINE_SCHEMA_VERSION = "3"
 _SAME_SLICE_COMPARISON_SCOPE = "same_eval_slice"
 _MAX_SAFE_ABS_ERROR = float(np.sqrt(np.finfo(np.float64).max) / 4.0)
-_INV_SQRT_TWO_PI = 1.0 / np.sqrt(2.0 * np.pi)
-_INV_SQRT_PI = 1.0 / np.sqrt(np.pi)
-_NORMAL_INTERVAL = NormalDist()
-_PROB_INTERVAL_LEVELS = (0.5, 0.8, 0.95)
-_PROB_INTERVAL_LEVEL_NAMES = {
-    level: str(int(round(level * 100))) for level in _PROB_INTERVAL_LEVELS
-}
 _BASELINE_GRANULAR_FIELDNAMES = [
     "model",
     "selected_model",
     "fit_status",
     "fallback_reason",
     *GRANULAR_FIELDNAMES,
-    "prediction_scale",
-    *[
-        field
-        for level_name in _PROB_INTERVAL_LEVEL_NAMES.values()
-        for field in (f"coverage_{level_name}", f"interval_width_{level_name}")
-    ],
 ]
 _BASELINE_FAILURE_FIELDNAMES = [
     "model",
@@ -145,16 +132,6 @@ class TargetSeriesView:
     spec: BaselineTargetSpec
     values: np.ndarray
     mask: np.ndarray
-    node_to_bin: dict[int, int]
-
-
-@dataclass
-class JointObservationLossSpec:
-    obs_weight_sum: float
-    ww_min_observed: int
-    hosp_min_observed: int
-    cases_min_observed: int
-    deaths_min_observed: int
 
 
 @dataclass(frozen=True)
@@ -215,32 +192,6 @@ def _resolve_split_bounds(dataset: EpiDataset) -> tuple[int, int]:
     return int(max_lag), int(len(dataset._temporal_coords))
 
 
-def _compute_sparsity_bins(
-    *,
-    mask: np.ndarray,
-    split_start: int,
-    split_end: int,
-    target_nodes: list[int],
-) -> dict[int, int]:
-    view = mask[split_start:split_end, :]
-    total_steps = max(1, view.shape[0])
-    rows: list[dict[str, Any]] = []
-    for node in target_nodes:
-        observed = int(view[:, node].sum())
-        sparsity_pct = 100.0 * (1.0 - (observed / total_steps))
-        rows.append({"node": node, "sparsity_pct": sparsity_pct})
-    frame = pd.DataFrame(rows)
-    if frame.empty:
-        return {}
-    if frame["sparsity_pct"].nunique() <= 1:
-        return {int(node): 0 for node in frame["node"].tolist()}
-    frame["bin"] = pd.qcut(frame["sparsity_pct"], q=10, labels=False, duplicates="drop")
-    return {
-        int(row["node"]): int(row["bin"]) if pd.notna(row["bin"]) else 0
-        for row in frame.to_dict(orient="records")
-    }
-
-
 def _resolve_baseline_models(models: list[str] | None) -> list[str]:
     if not models:
         return ["sarima"]
@@ -263,79 +214,14 @@ def _resolve_baseline_models(models: list[str] | None) -> list[str]:
     return resolved
 
 
-def _prepare_target_views(
-    *,
-    dataset: EpiDataset,
-    split_start: int,
-    split_end: int,
-    target_nodes: list[int],
-    include_sparsity_bins: bool,
-) -> dict[str, TargetSeriesView]:
+def _prepare_target_views(dataset: EpiDataset) -> dict[str, TargetSeriesView]:
     out: dict[str, TargetSeriesView] = {}
     for target_name, spec in _TARGET_SPECS.items():
         values = _torch_to_numpy_2d(getattr(dataset, spec.value_attr))
         mask = _torch_to_numpy_2d(getattr(dataset, spec.mask_attr))
         mask = (mask > 0).astype(np.float64)
-        node_to_bin = (
-            _compute_sparsity_bins(
-                mask=mask,
-                split_start=split_start,
-                split_end=split_end,
-                target_nodes=target_nodes,
-            )
-            if include_sparsity_bins
-            else {}
-        )
-        out[target_name] = TargetSeriesView(
-            spec=spec,
-            values=values,
-            mask=mask,
-            node_to_bin=node_to_bin,
-        )
+        out[target_name] = TargetSeriesView(spec=spec, values=values, mask=mask)
     return out
-
-
-def _required_observed_points(
-    *,
-    window_length: int,
-    permit: int,
-    cadence_mode: str,
-) -> int:
-    dense_required = max(0, int(window_length) - int(permit))
-    if cadence_mode == "daily":
-        return dense_required
-    if cadence_mode == "weekly_observed_dates":
-        return int(np.ceil(dense_required / _WEEKLY_CADENCE_DAYS))
-    raise ValueError(f"Unsupported cadence mode: {cadence_mode}")
-
-
-def _compute_valid_node_mask_for_target(
-    *,
-    target_view: TargetSeriesView,
-    forecast_start: int,
-    input_window_length: int,
-    horizon: int,
-    permit_map: dict[str, dict[str, int]],
-) -> np.ndarray:
-    target_name = target_view.spec.target_name
-    cadence_mode = target_view.spec.cadence_mode
-    history_slice = target_view.mask[
-        forecast_start - input_window_length : forecast_start
-    ]
-    target_slice = target_view.mask[forecast_start : forecast_start + horizon]
-    history_counts = history_slice.sum(axis=0)
-    target_counts = target_slice.sum(axis=0)
-    history_threshold = _required_observed_points(
-        window_length=input_window_length,
-        permit=int(permit_map["input"][target_name]),
-        cadence_mode=cadence_mode,
-    )
-    target_threshold = _required_observed_points(
-        window_length=horizon,
-        permit=int(permit_map["horizon"][target_name]),
-        cadence_mode=cadence_mode,
-    )
-    return (history_counts >= history_threshold) & (target_counts >= target_threshold)
 
 
 def _global_median_for_target(
@@ -349,30 +235,6 @@ def _global_median_for_target(
     train_mask_view = mask[train_start:train_end]
     global_obs = train_view[train_mask_view > 0]
     return float(np.nanmedian(global_obs)) if global_obs.size > 0 else 0.0
-
-
-def _resolve_joint_observation_loss_spec(
-    *,
-    config: EpiForecasterConfig,
-    horizon: int,
-) -> JointObservationLossSpec:
-    training_cfg = getattr(config, "training", None)
-    loss_cfg = getattr(training_cfg, "loss", None)
-    criterion = get_loss_from_config(
-        loss_cfg,
-        data_config=config.data,
-        observation_heads_config=config.model.observation_heads,
-        input_window_length=config.model.input_window_length,
-        forecast_horizon=horizon,
-    )
-
-    return JointObservationLossSpec(
-        obs_weight_sum=float(criterion.obs_weight_sum),
-        ww_min_observed=int(criterion.ww_min_observed),
-        hosp_min_observed=int(criterion.hosp_min_observed),
-        cases_min_observed=int(criterion.cases_min_observed),
-        deaths_min_observed=int(criterion.deaths_min_observed),
-    )
 
 
 def _predict_univariate_baseline(
@@ -663,25 +525,6 @@ def _predict_sarimax_normal_baseline(
     return results
 
 
-def run_baseline_evaluation(
-    *,
-    config: EpiForecasterConfig,
-    output_dir: Path,
-    models: list[str] | None = None,
-    config_path: str | None = None,
-    split: str = "test",
-    seasonal_period: int = 7,
-) -> dict[str, Path]:
-    return run_same_slice_baseline_evaluation(
-        config=config,
-        output_dir=output_dir,
-        models=models,
-        config_path=config_path,
-        split=split,
-        seasonal_period=seasonal_period,
-    )
-
-
 _SUPERVISION_KEY_BY_TARGET = {
     "hospitalizations": "hosp",
     "wastewater": "ww",
@@ -773,52 +616,263 @@ def _collect_per_target_results(
     raise ValueError(f"Unsupported baseline model: {model_name}")
 
 
-def _emit_baseline_rows(
+class _BaselineGranularRows:
+    """Granular row writer of the baselines at the TargetScorer seam.
+
+    It writes the model's granular columns and puts the fit identity of each
+    window in front of them. Set ``identity`` before each scorer update.
+    """
+
+    def __init__(self, split: str) -> None:
+        self._split = split
+        self._columns: dict[str, list[np.ndarray]] = {
+            name: [] for name in _BASELINE_GRANULAR_FIELDNAMES
+        }
+        self.identity: dict[str, list[str]] = {}
+
+    def write_rows(self, **kwargs: Any) -> None:
+        columns = _granular_columns_from_batch(
+            split_name=self._split, observed_only=True, **kwargs
+        )
+        weights = torch.nan_to_num(kwargs["weights"].detach().float(), nan=0.0)
+        batch_size, horizon = weights.shape
+        kept_cells = (weights > 0).cpu().numpy().reshape(-1)
+        sample_index = np.repeat(np.arange(batch_size), horizon)[kept_cells]
+        for name, values in self.identity.items():
+            self._columns[name].append(np.asarray(values, dtype=object)[sample_index])
+        for name, values in columns.items():
+            self._columns[name].append(np.asarray(values))
+
+    def frame(self) -> pd.DataFrame:
+        if not self._columns["split"]:
+            return pd.DataFrame(columns=_BASELINE_GRANULAR_FIELDNAMES)
+        return pd.DataFrame(
+            {name: np.concatenate(parts) for name, parts in self._columns.items()}
+        )
+
+
+def _baseline_target_forecast(
+    *,
+    head: str,
+    results: list[BaselinePredictionResult],
+    observed: torch.Tensor,
+    observed_mask: torch.Tensor | None,
+    weights: torch.Tensor,
+) -> TargetForecast:
+    """Adapt one target's baseline forecasts of a batch to a ``TargetForecast``.
+
+    Point baselines have no scale. A window gets a scale only when every window
+    of the batch has one. Cells with a non-finite or unsafe forecast get zero
+    weight, so they are not scored.
+    """
+    loc = torch.as_tensor(
+        np.stack([np.asarray(result.predictions) for result in results]),
+        dtype=torch.float64,
+    )
+    scale = None
+    if all(result.prediction_scale is not None for result in results):
+        scale = torch.as_tensor(
+            np.stack([np.asarray(result.prediction_scale) for result in results]),
+            dtype=torch.float64,
+        )
+    error = (loc - observed.to(torch.float64)).abs()
+    stable = torch.isfinite(loc) & torch.isfinite(error)
+    stable &= error <= _MAX_SAFE_ABS_ERROR
+    return TargetForecast(
+        head=head,
+        prediction=loc,
+        loc=loc,
+        scale=scale,
+        observed=observed,
+        observed_mask=observed_mask,
+        weights=weights * stable.to(weights.dtype),
+        mechanistic=None,
+        residual=None,
+        latent_source="",
+        latent=None,
+        true_latent=None,
+    )
+
+
+_REGION_SET_METRICS = ("nll", "crps", "wis")
+
+
+def _probabilistic_keys(head: str, level_names: list[str]) -> dict[str, str]:
+    """Aggregate column name to canonical probabilistic metric key of a target."""
+    keys = {
+        "nll_mean": f"nll_{head}_log1p_per_100k",
+        "crps_mean": f"crps_{head}_log1p_per_100k",
+        "wis_mean": f"wis_{head}_log1p_per_100k",
+    }
+    for level in level_names:
+        keys[f"coverage_{level}_mean"] = f"coverage_{level}_{head}"
+        keys[f"interval_width_{level}_mean"] = (
+            f"interval_width_{level}_{head}_log1p_per_100k"
+        )
+    keys["invalid_prediction_count"] = f"invalid_prediction_count_{head}"
+    keys["scale_floor_count"] = f"scale_floor_count_{head}"
+    return keys
+
+
+class _BaselineScoring:
+    """Scores every baseline model and target with its own ``TargetScorer``."""
+
+    def __init__(
+        self,
+        *,
+        criterion: JointInferenceLoss,
+        split: str,
+        region_sets: dict[str, frozenset[str]] | None,
+        temporal_coords: list[Any] | None,
+        region_ids: list[str] | None,
+        region_labels: list[str] | None,
+    ) -> None:
+        if criterion.distribution_family != "normal":
+            raise ValueError(
+                "Baseline predictive distributions are Normal; scoring them needs "
+                "training.loss.joint.distribution_family='normal', got "
+                f"{criterion.distribution_family!r}"
+            )
+        self._criterion = criterion
+        self._device = torch.device("cpu")
+        self._members = (
+            region_set_members(region_sets, region_ids, self._device)
+            if region_sets
+            else {}
+        )
+        self._temporal_coords = temporal_coords
+        self._region_ids = region_ids
+        self._region_labels = region_labels
+        self._scorers: dict[tuple[str, str], TargetScorer] = {}
+        # Scored cells and scored cells of a primary fit, per model and target.
+        self._cell_counts: dict[tuple[str, str], list[int]] = {}
+        self.granular_rows = _BaselineGranularRows(split)
+
+    def update(
+        self,
+        *,
+        model_name: str,
+        target_name: str,
+        results: list[BaselinePredictionResult],
+        observed: torch.Tensor,
+        observed_mask: torch.Tensor | None,
+        weights: torch.Tensor,
+        batch_data: Any,
+    ) -> None:
+        head = _SUPERVISION_KEY_BY_TARGET[target_name]
+        forecast = _baseline_target_forecast(
+            head=head,
+            results=results,
+            observed=observed,
+            observed_mask=observed_mask,
+            weights=weights,
+        )
+        key = (model_name, target_name)
+        if key not in self._scorers:
+            self._scorers[key] = TargetScorer(
+                head,
+                criterion=self._criterion,
+                device=self._device,
+                horizon=int(observed.shape[1]),
+                region_set_members=self._members,
+                granular_writer=self.granular_rows,
+                temporal_coords=self._temporal_coords,
+                region_ids=self._region_ids,
+                region_labels=self._region_labels,
+            )
+            self._cell_counts[key] = [0, 0]
+        self.granular_rows.identity = {
+            "model": [model_name] * len(results),
+            "selected_model": [result.model_name for result in results],
+            "fit_status": [result.fit_status for result in results],
+            "fallback_reason": [result.fallback_reason for result in results],
+        }
+        self._scorers[key].update(forecast, batch_data=batch_data)
+        scored_cells = (forecast.weights > 0).sum(dim=1).tolist()
+        counts = self._cell_counts[key]
+        for result, cells in zip(results, scored_cells, strict=True):
+            counts[0] += int(cells)
+            if result.fit_status == "fit_success":
+                counts[1] += int(cells)
+
+    def aggregate_frame(self) -> pd.DataFrame:
+        """One row of canonical scores per model and target with scored cells."""
+        level_names = [
+            interval_level_name(level) for level in self._criterion.interval_levels
+        ]
+        rows: list[dict[str, Any]] = []
+        for key in sorted(self._scorers):
+            model_name, target_name = key
+            scored_cells, primary_cells = self._cell_counts[key]
+            if scored_cells == 0:
+                continue
+            head = _SUPERVISION_KEY_BY_TARGET[target_name]
+            score = self._scorers[key].finalize()
+            metrics = score.metrics
+            row: dict[str, Any] = {
+                "model": model_name,
+                "target": target_name,
+                "mae_mean": metrics[f"mae_{head}_log1p_per_100k"],
+                "rmse_mean": metrics[f"rmse_{head}_log1p_per_100k"],
+                "r2_mean": metrics[f"r2_{head}_log1p_per_100k"],
+                **{
+                    column: metrics[metric_key]
+                    for column, metric_key in _probabilistic_keys(
+                        head, level_names
+                    ).items()
+                },
+            }
+            for name, region_metrics in sorted(score.region_set_metrics.items()):
+                for metric_name in _REGION_SET_METRICS:
+                    row[f"region_set_{name}_{metric_name}_mean"] = region_metrics[
+                        f"{metric_name}_{head}_log1p_per_100k"
+                    ]
+            row["observed_count_mean"] = float(metrics[f"observed_count_{head}"])
+            row["primary_success_rate_mean"] = primary_cells / scored_cells
+            rows.append(row)
+        if rows:
+            return pd.DataFrame(rows)
+        return pd.DataFrame(
+            columns=[
+                "model",
+                "target",
+                "mae_mean",
+                "rmse_mean",
+                "r2_mean",
+                *_probabilistic_keys("", level_names),
+                "observed_count_mean",
+                "primary_success_rate_mean",
+            ]
+        )
+
+
+def _score_baseline_targets(
     *,
     model_name: str,
     per_target_results: dict[str, list[BaselinePredictionResult]],
     obs_supervision: dict[str, Any],
+    targets_dict: dict[str, torch.Tensor | None],
     batch_data: Any,
-    granular_rows: list[dict[str, Any]],
+    scoring: _BaselineScoring,
     failure_rows: list[dict[str, Any]],
     temporal_coords: list[Any] | None,
     region_ids: list[str] | None,
     region_labels: list[str] | None,
-    split: str,
 ) -> tuple[int, str]:
-    """Build granular + failure rows for every target from per-target results.
+    """Score every supervised target of one baseline model and batch.
 
-    Shared across all baseline families so the comparison surface is identical.
     Returns ``(completed_series, last_target_name)`` for progress logging.
     """
     completed = 0
     last_target = ""
     for target_name, spec in _SAME_SLICE_TARGET_SPECS.items():
         last_target = target_name
-        supervision = obs_supervision[_SUPERVISION_KEY_BY_TARGET[target_name]]
-        target_tensor = supervision["target"]
-        weights = supervision["weights"]
-        if target_tensor is None or weights is None:
+        head = _SUPERVISION_KEY_BY_TARGET[target_name]
+        observed = obs_supervision[head]["target"]
+        weights = obs_supervision[head]["weights"]
+        if observed is None or weights is None:
             continue
         target_results = per_target_results[target_name]
-        predictions = np.stack([pred.predictions for pred in target_results], axis=0)
-        prediction_scales = (
-            np.stack(
-                [
-                    np.asarray(pred.prediction_scale, dtype=np.float64)
-                    for pred in target_results
-                ],
-                axis=0,
-            )
-            if all(
-                getattr(pred, "prediction_scale", None) is not None
-                for pred in target_results
-            )
-            else None
-        )
-        selected_models = [pred.model_name for pred in target_results]
-        fit_statuses = [pred.fit_status for pred in target_results]
-        fallback_reasons = [pred.fallback_reason for pred in target_results]
         completed += len(target_results)
         failure_rows.extend(
             _build_baseline_failure_rows(
@@ -831,23 +885,14 @@ def _emit_baseline_rows(
                 model_name=model_name,
             )
         )
-        granular_rows.extend(
-            _build_same_slice_granular_rows(
-                batch_data=batch_data,
-                spec=spec,
-                predictions=predictions,
-                prediction_scales=prediction_scales,
-                targets=target_tensor,
-                weights=weights,
-                temporal_coords=temporal_coords,
-                region_ids=region_ids,
-                region_labels=region_labels,
-                split=split,
-                model_name=model_name,
-                selected_model=selected_models,
-                fit_status=fit_statuses,
-                fallback_reason=fallback_reasons,
-            )
+        scoring.update(
+            model_name=model_name,
+            target_name=target_name,
+            results=target_results,
+            observed=observed,
+            observed_mask=targets_dict[f"{head}_mask"],
+            weights=weights,
+            batch_data=batch_data,
         )
     return completed, last_target
 
@@ -867,6 +912,7 @@ def compare_model_metrics_against_baselines(
             "r2": eval_metrics.get("r2_hosp_log1p_per_100k"),
             "crps": eval_metrics.get("crps_hosp_log1p_per_100k"),
             "nll": eval_metrics.get("nll_hosp_log1p_per_100k"),
+            "wis": eval_metrics.get("wis_hosp_log1p_per_100k"),
         },
         "wastewater": {
             "mae": eval_metrics.get("mae_ww_log1p_per_100k"),
@@ -874,6 +920,7 @@ def compare_model_metrics_against_baselines(
             "r2": eval_metrics.get("r2_ww_log1p_per_100k"),
             "crps": eval_metrics.get("crps_ww_log1p_per_100k"),
             "nll": eval_metrics.get("nll_ww_log1p_per_100k"),
+            "wis": eval_metrics.get("wis_ww_log1p_per_100k"),
         },
         "cases": {
             "mae": eval_metrics.get("mae_cases_log1p_per_100k"),
@@ -881,6 +928,7 @@ def compare_model_metrics_against_baselines(
             "r2": eval_metrics.get("r2_cases_log1p_per_100k"),
             "crps": eval_metrics.get("crps_cases_log1p_per_100k"),
             "nll": eval_metrics.get("nll_cases_log1p_per_100k"),
+            "wis": eval_metrics.get("wis_cases_log1p_per_100k"),
         },
         "deaths": {
             "mae": eval_metrics.get("mae_deaths_log1p_per_100k"),
@@ -888,6 +936,7 @@ def compare_model_metrics_against_baselines(
             "r2": eval_metrics.get("r2_deaths_log1p_per_100k"),
             "crps": eval_metrics.get("crps_deaths_log1p_per_100k"),
             "nll": eval_metrics.get("nll_deaths_log1p_per_100k"),
+            "wis": eval_metrics.get("wis_deaths_log1p_per_100k"),
         },
     }
     lo_baseline_by_target_metric: dict[tuple[str, str], float] = {}
@@ -908,7 +957,7 @@ def compare_model_metrics_against_baselines(
         target = str(baseline_row.get("target"))
         model_name = str(baseline_row["model"])
         if target in model_target_metrics:
-            for metric_name in ["mae", "rmse", "r2", "crps", "nll"]:
+            for metric_name in ["mae", "rmse", "r2", "crps", "nll", "wis"]:
                 baseline_value = baseline_row.get(f"{metric_name}_mean")
                 model_value = model_target_metrics[target].get(metric_name)
                 if baseline_value is None or model_value is None:
@@ -979,78 +1028,6 @@ def _safe_skill_ratio(*, numerator: float, denominator: float) -> float | None:
     return float(numerator / denominator)
 
 
-def _normal_nll(
-    *,
-    prediction: np.ndarray,
-    scale: np.ndarray,
-    target: np.ndarray,
-) -> np.ndarray:
-    scale = np.maximum(np.asarray(scale, dtype=np.float64), 1.0e-6)
-    z = (
-        np.asarray(target, dtype=np.float64) - np.asarray(prediction, dtype=np.float64)
-    ) / scale
-    return 0.5 * (np.log(2.0 * np.pi) + 2.0 * np.log(scale) + np.square(z))
-
-
-def _normal_crps(
-    *,
-    prediction: np.ndarray,
-    scale: np.ndarray,
-    target: np.ndarray,
-) -> np.ndarray:
-    scale = np.maximum(np.asarray(scale, dtype=np.float64), 1.0e-6)
-    z = (
-        np.asarray(target, dtype=np.float64) - np.asarray(prediction, dtype=np.float64)
-    ) / scale
-    pdf = np.exp(-0.5 * np.square(z)) * _INV_SQRT_TWO_PI
-    cdf = ndtr(z)
-    crps = scale * (z * (2.0 * cdf - 1.0) + 2.0 * pdf - _INV_SQRT_PI)
-    return np.maximum(crps, 0.0)
-
-
-def _probabilistic_row_metrics(
-    *,
-    prediction: float,
-    scale: float | None,
-    target: float,
-) -> dict[str, float]:
-    row = {
-        "prediction_scale": float("nan"),
-        "nll": float("nan"),
-        "crps": float("nan"),
-    }
-    for level_name in _PROB_INTERVAL_LEVEL_NAMES.values():
-        row[f"coverage_{level_name}"] = float("nan")
-        row[f"interval_width_{level_name}"] = float("nan")
-
-    if scale is None or not np.isfinite(scale) or scale <= 0:
-        return row
-
-    scale_value = float(max(scale, 1.0e-6))
-    prediction_arr = np.asarray([prediction], dtype=np.float64)
-    scale_arr = np.asarray([scale_value], dtype=np.float64)
-    target_arr = np.asarray([target], dtype=np.float64)
-    row["prediction_scale"] = scale_value
-    row["nll"] = float(
-        _normal_nll(prediction=prediction_arr, scale=scale_arr, target=target_arr)[0]
-    )
-    row["crps"] = float(
-        _normal_crps(prediction=prediction_arr, scale=scale_arr, target=target_arr)[0]
-    )
-    for level, level_name in _PROB_INTERVAL_LEVEL_NAMES.items():
-        z = _NORMAL_INTERVAL.inv_cdf((1.0 + float(level)) / 2.0)
-        half_width = z * scale_value
-        low = max(prediction - half_width, TARGET_LOWER_BOUND)
-        high = max(prediction + half_width, TARGET_LOWER_BOUND)
-        covered = float(low <= target <= high)
-        row[f"interval_low_{level_name}"] = float(low)
-        row[f"interval_high_{level_name}"] = float(high)
-        row[f"covered_{level_name}"] = covered
-        row[f"coverage_{level_name}"] = covered
-        row[f"interval_width_{level_name}"] = float(high - low)
-    return row
-
-
 def _normalize_baseline_target_metrics_csv(
     baseline_results_csv: Path,
 ) -> pd.DataFrame:
@@ -1066,98 +1043,6 @@ def _normalize_baseline_target_metrics_csv(
         return baseline_df
 
     return pd.DataFrame(columns=["model", "target", "mae_mean", "rmse_mean", "r2_mean"])
-
-
-def _compute_metrics_from_granular_rows(rows: pd.DataFrame) -> dict[str, float]:
-    if rows.empty:
-        empty_metrics = {
-            "mae": float("nan"),
-            "rmse": float("nan"),
-            "r2": float("nan"),
-            "observed_count": 0.0,
-            "primary_success_rate": float("nan"),
-        }
-        empty_metrics.update(_empty_probabilistic_metrics())
-        return empty_metrics
-
-    observed = pd.to_numeric(rows["observed"], errors="coerce")
-    abs_error = pd.to_numeric(rows["abs_error"], errors="coerce")
-    sq_error = pd.to_numeric(rows["sq_error"], errors="coerce")
-    # ``fit_status`` is only present for baseline granular rows; the model's own
-    # eval granular reuses this function and has no such column. When absent,
-    # primary_success_rate is undefined (the model always "succeeds").
-    if "fit_status" in rows.columns:
-        fit_status = rows["fit_status"].astype(str)
-    else:
-        fit_status = None
-    valid = np.isfinite(observed) & np.isfinite(abs_error) & np.isfinite(sq_error)
-    observed = observed[valid].astype(float)
-    abs_error = abs_error[valid].astype(float)
-    sq_error = sq_error[valid].astype(float)
-    fit_status_valid = fit_status[valid] if fit_status is not None else None
-    if observed.empty:
-        empty_metrics = {
-            "mae": float("nan"),
-            "rmse": float("nan"),
-            "r2": float("nan"),
-            "observed_count": 0.0,
-            "primary_success_rate": float("nan"),
-        }
-        empty_metrics.update(_empty_probabilistic_metrics())
-        return empty_metrics
-
-    weight_sum = float(len(observed))
-    mae = float(abs_error.sum() / weight_sum)
-    rmse = float(np.sqrt(sq_error.sum() / weight_sum))
-    ss_res = float(sq_error.sum())
-    target_weighted_sum = float(observed.sum())
-    target_weighted_sq_sum = float((observed**2).sum())
-    ss_tot = target_weighted_sq_sum - (target_weighted_sum**2) / max(weight_sum, 1.0)
-    r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else float("nan")
-    # Fraction of scored cells where the primary method produced the forecast
-    # (i.e. did not fall back to last-observed / global median). Disclosed so the
-    # composite-method metrics are interpretable.
-    primary_success_rate = (
-        float((fit_status_valid == "fit_success").mean())
-        if fit_status_valid is not None
-        else float("nan")
-    )
-    metrics = {
-        "mae": mae,
-        "rmse": rmse,
-        "r2": r2,
-        "observed_count": weight_sum,
-        "primary_success_rate": primary_success_rate,
-    }
-    metrics.update(_compute_probabilistic_metrics_from_rows(rows[valid]))
-    return metrics
-
-
-def _empty_probabilistic_metrics() -> dict[str, float]:
-    metrics = {
-        "crps": float("nan"),
-        "nll": float("nan"),
-        "prediction_scale": float("nan"),
-    }
-    for level_name in _PROB_INTERVAL_LEVEL_NAMES.values():
-        metrics[f"coverage_{level_name}"] = float("nan")
-        metrics[f"interval_width_{level_name}"] = float("nan")
-    return metrics
-
-
-def _compute_probabilistic_metrics_from_rows(rows: pd.DataFrame) -> dict[str, float]:
-    metrics = _empty_probabilistic_metrics()
-    if rows.empty or "crps" not in rows.columns:
-        return metrics
-
-    for metric_name in list(metrics):
-        if metric_name not in rows.columns:
-            continue
-        values = pd.to_numeric(rows[metric_name], errors="coerce")
-        values = values[np.isfinite(values)]
-        if not values.empty:
-            metrics[metric_name] = float(values.mean())
-    return metrics
 
 
 def _extract_same_slice_history(
@@ -1206,131 +1091,6 @@ def _targets_dict_from_batch(batch_data: Any) -> dict[str, torch.Tensor | None]:
     }
 
 
-def _build_same_slice_granular_rows(
-    *,
-    batch_data: Any,
-    spec: SameSliceTargetSpec,
-    predictions: np.ndarray,
-    prediction_scales: np.ndarray | None,
-    targets: torch.Tensor,
-    weights: torch.Tensor,
-    temporal_coords: list[Any] | None,
-    region_ids: list[str] | None,
-    region_labels: list[str] | None,
-    split: str,
-    model_name: str,
-    selected_model: str | list[str],
-    fit_status: str | list[str],
-    fallback_reason: str | list[str],
-    batch_indices: list[int] | None = None,
-) -> list[dict[str, Any]]:
-    pred = np.asarray(predictions, dtype=np.float64)
-    target = (
-        torch.nan_to_num(targets.detach().float(), nan=0.0)
-        .cpu()
-        .numpy()
-        .astype(np.float64)
-    )
-    observed_weights = (
-        torch.nan_to_num(weights.detach().float(), nan=0.0)
-        .cpu()
-        .numpy()
-        .astype(np.float64)
-    )
-    with np.errstate(over="ignore", invalid="ignore"):
-        error = pred - target
-        abs_error = np.abs(error)
-        sq_error = np.square(error)
-
-    target_nodes = batch_data.target_node.detach().cpu().tolist()
-    window_starts = batch_data.window_start.detach().cpu().tolist()
-    input_window_length = int(getattr(batch_data, "hosp_hist").shape[1])
-
-    rows: list[dict[str, Any]] = []
-    batch_size, horizon_size = target.shape
-    source_indices = batch_indices or list(range(batch_size))
-    for batch_index, source_index in enumerate(source_indices):
-        selected_model_value = (
-            selected_model[source_index]
-            if isinstance(selected_model, list)
-            else selected_model
-        )
-        fit_status_value = (
-            fit_status[source_index] if isinstance(fit_status, list) else fit_status
-        )
-        fallback_reason_value = (
-            fallback_reason[source_index]
-            if isinstance(fallback_reason, list)
-            else fallback_reason
-        )
-        node_id = int(target_nodes[source_index])
-        window_start = int(window_starts[source_index])
-        window_start_date = _format_temporal_coord(temporal_coords, window_start)
-        region_id = ""
-        region_label = ""
-        if region_ids is not None and 0 <= node_id < len(region_ids):
-            region_id = str(region_ids[node_id])
-        if region_labels is not None and 0 <= node_id < len(region_labels):
-            region_label = str(region_labels[node_id])
-        if not region_label:
-            region_label = region_id
-
-        for horizon_index in range(horizon_size):
-            if not bool(observed_weights[batch_index, horizon_index] > 0):
-                continue
-            pred_value = float(pred[batch_index, horizon_index])
-            target_value = float(target[batch_index, horizon_index])
-            scale_value = (
-                float(prediction_scales[batch_index, horizon_index])
-                if prediction_scales is not None
-                else None
-            )
-            abs_error_value = float(abs_error[batch_index, horizon_index])
-            sq_error_value = float(sq_error[batch_index, horizon_index])
-            if not all(
-                np.isfinite(value)
-                for value in (
-                    pred_value,
-                    target_value,
-                    abs_error_value,
-                    sq_error_value,
-                )
-            ):
-                continue
-            if abs_error_value > _MAX_SAFE_ABS_ERROR:
-                continue
-            target_index = window_start + input_window_length + horizon_index
-            row = {
-                "model": model_name,
-                "selected_model": selected_model_value,
-                "fit_status": fit_status_value,
-                "fallback_reason": fallback_reason_value,
-                "split": split,
-                "target": spec.canonical_name,
-                "node_id": node_id,
-                "region_id": region_id,
-                "region_label": region_label,
-                "window_start": window_start,
-                "window_start_date": window_start_date,
-                "horizon": horizon_index + 1,
-                "target_index": target_index,
-                "target_date": _format_temporal_coord(temporal_coords, target_index),
-                "observed": target_value,
-                "prediction": pred_value,
-                "abs_error": abs_error_value,
-                "sq_error": sq_error_value,
-            }
-            row.update(
-                _probabilistic_row_metrics(
-                    prediction=pred_value,
-                    scale=scale_value,
-                    target=target_value,
-                )
-            )
-            rows.append(row)
-    return rows
-
-
 def _build_baseline_failure_rows(
     *,
     batch_data: Any,
@@ -1375,60 +1135,6 @@ def _build_baseline_failure_rows(
             }
         )
     return rows
-
-
-def _aggregate_same_slice_granular_rows(granular_df: pd.DataFrame) -> pd.DataFrame:
-    if granular_df.empty:
-        return pd.DataFrame(
-            columns=[
-                "model",
-                "target",
-                "mae_mean",
-                "rmse_mean",
-                "r2_mean",
-                "crps_mean",
-                "nll_mean",
-                "prediction_scale_mean",
-                *[
-                    column
-                    for level_name in _PROB_INTERVAL_LEVEL_NAMES.values()
-                    for column in (
-                        f"coverage_{level_name}_mean",
-                        f"interval_width_{level_name}_mean",
-                    )
-                ],
-                "observed_count_mean",
-                "primary_success_rate_mean",
-            ]
-        )
-
-    aggregate_rows: list[dict[str, Any]] = []
-    for (model_name, target_name), group in granular_df.groupby(["model", "target"]):
-        metrics = _compute_metrics_from_granular_rows(group)
-        aggregate_rows.append(
-            {
-                "model": str(model_name),
-                "target": str(target_name),
-                "mae_mean": metrics["mae"],
-                "rmse_mean": metrics["rmse"],
-                "r2_mean": metrics["r2"],
-                "crps_mean": metrics["crps"],
-                "nll_mean": metrics["nll"],
-                "prediction_scale_mean": metrics["prediction_scale"],
-                **{
-                    f"{metric_name}_mean": metrics[metric_name]
-                    for level_name in _PROB_INTERVAL_LEVEL_NAMES.values()
-                    for metric_name in (
-                        f"coverage_{level_name}",
-                        f"interval_width_{level_name}",
-                    )
-                },
-                "observed_count_mean": metrics["observed_count"],
-                "primary_success_rate_mean": metrics["primary_success_rate"],
-            }
-        )
-
-    return pd.DataFrame(aggregate_rows)
 
 
 def _safe_len(obj: Any) -> int | None:
@@ -1497,13 +1203,7 @@ def run_same_slice_baseline_evaluation(
     )
     region_ids = list(getattr(dataset, "_region_ids", []) or [])
     region_labels = list(getattr(dataset, "_region_labels", []) or [])
-    target_views = _prepare_target_views(
-        dataset=dataset,
-        split_start=split_start,
-        split_end=split_end,
-        target_nodes=target_nodes,
-        include_sparsity_bins=False,
-    )
+    target_views = _prepare_target_views(dataset)
     global_medians = {
         target_name: _global_median_for_target(
             values=target_view.values,
@@ -1518,7 +1218,18 @@ def run_same_slice_baseline_evaluation(
         time.perf_counter() - eval_start,
     )
 
-    granular_rows: list[dict[str, Any]] = []
+    scoring = _BaselineScoring(
+        criterion=criterion,
+        split=split.lower(),
+        region_sets=(
+            load_manifest_region_sets(Path(config.training.crossval_manifest_path))
+            if split.lower() == "test" and config.training.crossval_manifest_path
+            else None
+        ),
+        temporal_coords=temporal_coords,
+        region_ids=region_ids,
+        region_labels=region_labels,
+    )
     failure_rows: list[dict[str, Any]] = []
     processed_batches = 0
     completed_series = 0
@@ -1555,17 +1266,17 @@ def run_same_slice_baseline_evaluation(
                 seasonal_period=seasonal_period,
                 temporal_covariates=dataset_temporal_covariates,
             )
-            completed_delta, current_target_name = _emit_baseline_rows(
+            completed_delta, current_target_name = _score_baseline_targets(
                 model_name=model_name,
                 per_target_results=per_target_results,
                 obs_supervision=obs_supervision,
+                targets_dict=targets_dict,
                 batch_data=batch_data,
-                granular_rows=granular_rows,
+                scoring=scoring,
                 failure_rows=failure_rows,
                 temporal_coords=temporal_coords,
                 region_ids=region_ids,
                 region_labels=region_labels,
-                split=split.lower(),
             )
             completed_series += completed_delta
         processed_batches += 1
@@ -1578,11 +1289,10 @@ def run_same_slice_baseline_evaluation(
         if should_log_progress:
             batch_suffix = f"/{total_batches}" if total_batches is not None else ""
             logger.info(
-                "[baseline_eval] Progress: batches=%d%s series=%d rows=%d current_model=%s current_target=%s elapsed=%.2fs last_batch=%.2fs",
+                "[baseline_eval] Progress: batches=%d%s series=%d current_model=%s current_target=%s elapsed=%.2fs last_batch=%.2fs",
                 processed_batches,
                 batch_suffix,
                 completed_series,
-                len(granular_rows),
                 current_model_name or "unknown",
                 current_target_name or "unknown",
                 now - eval_start,
@@ -1591,9 +1301,9 @@ def run_same_slice_baseline_evaluation(
             last_progress_log = now
 
     aggregate_start = time.perf_counter()
-    granular_df = pd.DataFrame(granular_rows, columns=_BASELINE_GRANULAR_FIELDNAMES)
+    granular_df = scoring.granular_rows.frame()
     failure_df = pd.DataFrame(failure_rows, columns=_BASELINE_FAILURE_FIELDNAMES)
-    aggregate_df = _aggregate_same_slice_granular_rows(granular_df)
+    aggregate_df = scoring.aggregate_frame()
     logger.info(
         "[baseline_eval] Aggregated granular rows in %.2fs: rows=%d failures=%d aggregate_rows=%d",
         time.perf_counter() - aggregate_start,

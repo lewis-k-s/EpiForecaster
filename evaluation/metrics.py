@@ -13,6 +13,7 @@ from evaluation.distribution_scores import (
     censored_normal_nll,
     clipped_interval,
     distribution_wis,
+    normal_crps,
     standard_wis_half_widths,
     student_t_crps,
 )
@@ -147,20 +148,6 @@ def interval_level_name(level: float) -> str:
     if abs(pct - round(pct)) < 1e-6:
         return str(int(round(pct)))
     return f"{pct:.2f}".rstrip("0").rstrip(".").replace(".", "p")
-
-
-def _normal_crps(
-    *,
-    loc: torch.Tensor,
-    scale: torch.Tensor,
-    target: torch.Tensor,
-) -> torch.Tensor:
-    z = (target - loc) / scale
-    cdf = 0.5 * (1.0 + torch.erf(z / math.sqrt(2.0)))
-    pdf = torch.exp(-0.5 * z**2) / math.sqrt(2.0 * math.pi)
-    return (
-        scale * (z * (2.0 * cdf - 1.0) + 2.0 * pdf - 1.0 / math.sqrt(math.pi))
-    ).clamp_min(0.0)
 
 
 def standard_interval_half_width(
@@ -406,7 +393,7 @@ def _distribution_metric_step(
             distribution_df=distribution_df,
         )
         if distribution_family == "normal":
-            crps = _normal_crps(loc=loc_clean, scale=scale_clean, target=target_clean)
+            crps = normal_crps(loc_clean, scale_clean, target_clean)
         else:
             crps = student_t_crps(loc_clean, scale_clean, target_clean, distribution_df)
     nll = torch.nan_to_num(

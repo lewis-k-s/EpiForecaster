@@ -20,7 +20,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from evaluation.baseline_eval import run_baseline_evaluation
+from evaluation.baseline_eval import run_same_slice_baseline_evaluation
 from models.configs import EpiForecasterConfig
 
 # Reported/default comparison: stable univariate references plus covariate-aware
@@ -132,7 +132,7 @@ def main() -> int:
     logger.info("  dataset_path: %s", cfg.data.dataset_path)
     logger.info("  run_id: %s", cfg.data.run_id)
 
-    artifacts = run_baseline_evaluation(
+    artifacts = run_same_slice_baseline_evaluation(
         config=cfg,
         config_path=str(args.config),
         output_dir=args.output_dir,

@@ -819,18 +819,12 @@ def eval_epiforecaster(
     required=True,
     help="Directory where baseline artifacts will be written.",
 )
-@click.option(
-    "--disable-sparsity-bins",
-    is_flag=True,
-    help="Disable sparsity-decile stratified reporting.",
-)
 def eval_baselines(
     config: str,
     models: str,
     split: str,
     seasonal_period: int,
     output_dir: Path,
-    disable_sparsity_bins: bool,
 ):
     """Run same-slice baseline benchmarking for EpiForecaster targets."""
     try:
@@ -839,7 +833,7 @@ def eval_baselines(
 
         cfg = EpiForecasterConfig.load(config)
 
-        from evaluation.baseline_eval import run_baseline_evaluation
+        from evaluation.baseline_eval import run_same_slice_baseline_evaluation
 
         selected_models = (
             ["exp_smoothing", "last_observed", "sarima", "sarimax", "varmax"]
@@ -854,7 +848,7 @@ def eval_baselines(
             run_output_dir = (
                 output_dir / split_name if len(split_list) > 1 else output_dir
             )
-            artifacts = run_baseline_evaluation(
+            artifacts = run_same_slice_baseline_evaluation(
                 config=cfg,
                 models=selected_models,
                 config_path=config,
