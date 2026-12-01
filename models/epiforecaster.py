@@ -19,14 +19,16 @@ from .configs import (
     SIRPhysicsConfig,
 )
 from .anchor_utils import resolve_last_valid_anchor
+from .kernel_families import DELAY_KERNEL, SHEDDING_KERNEL
 from .mobility_gnn import MobilityDenseEncoder
-from .observation_heads import DELAY_KERNEL, SHEDDING_KERNEL, ObservationHead
+from .observation_heads import ObservationHead
 from .sir_rollforward import SIRRollForward, generation_interval_weights
 from .transformer_backbone import TransformerBackbone
 
 logger = logging.getLogger(__name__)
 
-# Output keys of each observation head, with the head component they hold.
+# Output keys of each observation head, with the component of the observation
+# head that they hold.
 _HEAD_OUTPUT_KEYS = (
     ("dist_{}_loc", "distribution_loc"),
     ("dist_{}_scale", "scale"),
@@ -549,9 +551,9 @@ class EpiForecaster(nn.Module):
             cases_source = incidence_source
         else:
             cases_source = prevalence_source
-        # Observed hospitalizations are reported admissions, so the head reads
-        # the I -> H flow. A week total also reads the `week_total_extension`
-        # days past the horizon.
+        # Observed hospitalizations are reported admissions, so the observation
+        # head reads the I -> H flow. A week total also reads the
+        # `week_total_extension` days past the horizon.
         hospitalization_source = torch.cat(
             [
                 torch.zeros(B, 1, device=beta_t.device, dtype=beta_t.dtype),
@@ -604,7 +606,7 @@ class EpiForecaster(nn.Module):
         history_outputs: dict[str, torch.Tensor] = {}
         for name, inputs in head_inputs.items():
             distribution = inputs.head.forward_distribution(
-                I_trajectory=inputs.source,
+                source=inputs.source,
                 obs_context=inputs.context,
                 last_observed=inputs.last,
                 last_observed_mask=inputs.last_mask,

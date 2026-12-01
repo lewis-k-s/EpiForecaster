@@ -7,7 +7,7 @@ from typing import Any, cast
 import yaml
 from omegaconf import MISSING, DictConfig, OmegaConf
 
-from models.observation_heads import DELAY_KERNEL, SHEDDING_KERNEL
+from models.kernel_families import DELAY_KERNEL, SHEDDING_KERNEL
 
 GNN_TYPES = ["gcn", "gat"]
 GRAPH_ADJACENCY_SOURCES = ["mobility", "spatial_knn", "spatial_queen"]

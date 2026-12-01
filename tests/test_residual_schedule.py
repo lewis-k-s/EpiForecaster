@@ -22,7 +22,8 @@ from models.configs import (
     resolve_residual_schedule_phase,
 )
 from models.epiforecaster import EpiForecaster
-from models.observation_heads import DELAY_KERNEL, SHEDDING_KERNEL, ObservationHead
+from models.kernel_families import DELAY_KERNEL, SHEDDING_KERNEL
+from models.observation_heads import ObservationHead
 from training.checkpoints import check_checkpoint_contract
 
 pytestmark = pytest.mark.epiforecaster
@@ -200,7 +201,7 @@ _HEAD_FACTORIES = tuple(
 
 
 def _forward_kwargs(head, trajectory, context):
-    return {"I_trajectory": trajectory, "obs_context": context}
+    return {"source": trajectory, "obs_context": context}
 
 
 class TestHeadResidualBound:

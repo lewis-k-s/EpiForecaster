@@ -10,10 +10,10 @@ import math
 import pytest
 import torch
 
+from models.configs import ModelVariant, ObservationHeadConfig, SIRPhysicsConfig
+from models.epiforecaster import EpiForecaster
+from models.kernel_families import DELAY_KERNEL, SHEDDING_KERNEL, KernelFamily
 from models.observation_heads import (
-    DELAY_KERNEL,
-    SHEDDING_KERNEL,
-    KernelFamily,
     ObservationHead,
     ObservationKernel,
     _inverse_bounded_sigmoid,
@@ -135,10 +135,10 @@ class TestKernelCausality:
         kernel = ObservationKernel(family, kernel_length=5, learnable=False)
 
         # Create trajectory with all zeros except at position 5
-        I_trajectory = _zeros_tensor(1, 10)
-        I_trajectory[0, 5] = 100.0
+        source = _zeros_tensor(1, 10)
+        source[0, 5] = 100.0
 
-        output = kernel(I_trajectory)
+        output = kernel(source)
 
         # The impulse at t=5 should only affect outputs t >= 5
         assert torch.all(output[0, 0:5] < 1e-6)
@@ -155,10 +155,10 @@ class TestKernelCausality:
             learnable=False,
         )
 
-        I_trajectory = _zeros_tensor(1, 20)
-        I_trajectory[0, 5] = 1.0
+        source = _zeros_tensor(1, 20)
+        source[0, 5] = 1.0
 
-        output = kernel(I_trajectory)
+        output = kernel(source)
         weights = kernel.get_kernel_weights()
 
         assert torch.allclose(
@@ -180,8 +180,8 @@ class TestKernelGradients:
             kernel.kernel[1] = torch.tensor(float("inf"), dtype=kernel.kernel.dtype)
             kernel.kernel[2] = torch.tensor(float("-inf"), dtype=kernel.kernel.dtype)
 
-        I_trajectory = _rand_tensor(2, 10).requires_grad_(True)
-        output = kernel(I_trajectory)
+        source = _rand_tensor(2, 10).requires_grad_(True)
+        output = kernel(source)
         assert torch.isfinite(output).all()
 
         loss = output.sum()
@@ -195,12 +195,12 @@ class TestKernelGradients:
         """A frozen kernel is a buffer; its input still receives gradients."""
         kernel = ObservationKernel(family, kernel_length=5, learnable=False)
 
-        I_trajectory = (_rand_tensor(2, 10) * 100).requires_grad_(True)
-        kernel(I_trajectory).sum().backward()
+        source = (_rand_tensor(2, 10) * 100).requires_grad_(True)
+        kernel(source).sum().backward()
 
         assert not isinstance(kernel.kernel, torch.nn.Parameter)
         assert list(kernel.parameters()) == []
-        assert I_trajectory.grad is not None
+        assert source.grad is not None
 
 
 # Per family: Gamma prior, kernel length, and the expected mean and std delay.
@@ -312,15 +312,15 @@ class TestKernelGamma:
             family, kernel_length=7, gamma_shape=shape, gamma_scale=scale
         )
 
-        I_trajectory = _rand_tensor(2, 10).requires_grad_(True)
-        kernel(I_trajectory).sum().backward()
+        source = _rand_tensor(2, 10).requires_grad_(True)
+        kernel(source).sum().backward()
 
         assert kernel.gamma_shape_raw.grad is not None
         assert kernel.gamma_scale_raw.grad is not None
         assert torch.isfinite(kernel.gamma_shape_raw.grad).all()
         assert torch.isfinite(kernel.gamma_scale_raw.grad).all()
-        assert I_trajectory.grad is not None
-        assert torch.isfinite(I_trajectory.grad).all()
+        assert source.grad is not None
+        assert torch.isfinite(source.grad).all()
 
     @GAMMA_PRIORS
     def test_gamma_smooth_bounds_remain_open_at_extreme_coordinates(self, prior):
@@ -363,8 +363,8 @@ class TestKernelGamma:
         assert torch.isfinite(weights).all()
         assert torch.allclose(weights.sum(), torch.tensor(1.0), atol=1e-6)
 
-        I_trajectory = _rand_tensor(2, 10).requires_grad_(True)
-        output = kernel(I_trajectory)
+        source = _rand_tensor(2, 10).requires_grad_(True)
+        output = kernel(source)
         assert torch.isfinite(output).all()
         output.sum().backward()
         assert torch.isfinite(kernel.gamma_shape_raw.grad).all()
@@ -465,9 +465,9 @@ class TestObservationHead:
             )
             for scale_init in (0.5, 2.0)
         ]
-        I_trajectory = _rand_tensor(1, 10) * 0.1  # Fractions
+        source = _rand_tensor(1, 10) * 0.1  # Fractions
 
-        output_low, output_high = (head(I_trajectory) for head in heads)
+        output_low, output_high = (head(source) for head in heads)
 
         assert output_high.sum() > output_low.sum()
 
@@ -483,11 +483,11 @@ class TestObservationHead:
         """Zero-initialized residual projection should not affect startup output."""
         head = _head(target, residual_dim=4, alpha_init=0.2)
 
-        I_trajectory = _ones_tensor(2, 12) * 0.001
+        source = _ones_tensor(2, 12) * 0.001
         obs_context = torch.ones(2, 12, 4, dtype=torch.float32) * 0.1
 
-        no_context = head(I_trajectory, obs_context=None)
-        with_context = head(I_trajectory, obs_context=obs_context)
+        no_context = head(source, obs_context=None)
+        with_context = head(source, obs_context=obs_context)
         # Relaxed tolerance for small random init in residual_proj
         assert torch.allclose(no_context, with_context, atol=1e-2)
 
@@ -495,7 +495,7 @@ class TestObservationHead:
     def test_forward_on_accelerator_after_module_transfer(
         self, target, accelerator_device
     ):
-        """Head params/buffers should follow module transfer to accelerator."""
+        """Observation head params/buffers follow module transfer to accelerator."""
         head = _head(
             target,
             learnable_kernel=False,
@@ -509,10 +509,10 @@ class TestObservationHead:
         for buffer in head.kernel.buffers():
             assert buffer.device.type == accelerator_device.type
 
-        I_trajectory = _rand_tensor(2, 12).to(accelerator_device) * 0.1
+        source = _rand_tensor(2, 12).to(accelerator_device) * 0.1
         obs_context = _rand_tensor(2, 12, 4).to(accelerator_device)
 
-        output = head(I_trajectory, obs_context)
+        output = head(source, obs_context)
 
         assert output.device.type == accelerator_device.type
         assert torch.isfinite(output).all()
@@ -525,21 +525,21 @@ class TestObservationHead:
             learnable_scale=False,
             delta_forecasting=True,
         )
-        I_trajectory = _ones_tensor(1, 6) * 0.001
+        source = _ones_tensor(1, 6) * 0.001
 
         anchored = head(
-            I_trajectory,
+            source,
             last_observed=torch.tensor([2.0]),
             last_observed_mask=torch.tensor([1.0]),
         )
         unanchored = head(
-            I_trajectory,
+            source,
             last_observed=torch.tensor([2.0]),
             last_observed_mask=torch.tensor([0.0]),
         )
 
         assert anchored[0, 0].item() == pytest.approx(2.0, abs=1e-6)
-        assert torch.allclose(unanchored, head(I_trajectory))
+        assert torch.allclose(unanchored, head(source))
 
     def test_delta_forecasting_can_be_disabled_even_with_anchor_inputs(self, target):
         head = _head(
@@ -549,13 +549,13 @@ class TestObservationHead:
             delta_forecasting=True,
             anchor_mode="disabled",
         )
-        I_trajectory = _ones_tensor(1, 6) * 0.001
+        source = _ones_tensor(1, 6) * 0.001
         output = head(
-            I_trajectory,
+            source,
             last_observed=torch.tensor([5.0]),
             last_observed_mask=torch.tensor([1.0]),
         )
-        assert torch.allclose(output, head(I_trajectory))
+        assert torch.allclose(output, head(source))
 
     def test_distribution_exposes_exact_anchored_path_decomposition(self, target):
         head = _head(
@@ -697,6 +697,130 @@ class TestObservationHead:
         assert torch.isfinite(output).all()
 
 
+# The settings that differ between targets, as the model gives them with
+# anchoring, hosp_week_total and every count-step floor turned on (see
+# ``_wired_model``). Deaths are not anchored; wastewater has no count-step
+# floor and reads its source through the shedding kernel.
+TARGET_SETTINGS: dict[str, dict[str, object]] = {
+    "ww": {"delta_forecasting": True, "aggregation_window": 1},
+    "hosp": {
+        "delta_forecasting": True,
+        "aggregation_window": 7,
+        "count_step_scale_floor": 0.1,
+    },
+    "cases": {
+        "delta_forecasting": True,
+        "aggregation_window": 1,
+        "count_step_scale_floor": 0.2,
+    },
+    "deaths": {
+        "delta_forecasting": False,
+        "aggregation_window": 1,
+        "count_step_scale_floor": 0.3,
+    },
+}
+
+
+def _wired_model() -> EpiForecaster:
+    """Build a model that turns on every per-target observation head setting."""
+    torch.manual_seed(0)
+    return EpiForecaster(
+        variant_type=ModelVariant(
+            cases=True, mobility=False, regions=False, biomarkers=False
+        ),
+        sir_physics=SIRPhysicsConfig(),
+        observation_heads=ObservationHeadConfig(
+            delta_forecasting=True,
+            hosp_week_total=True,
+            count_step_scale_floor_hosp=0.1,
+            count_step_scale_floor_cases=0.2,
+            count_step_scale_floor_deaths=0.3,
+        ),
+        temporal_input_dim=9,
+        forecast_horizon=7,
+        sequence_length=14,
+        head_d_model=8,
+    )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+class TestPerTargetSettings:
+    """The observation head of each target with the settings of that target."""
+
+    def _target_head(self, target: str, **kwargs: object) -> ObservationHead:
+        return _head(
+            target,
+            kernel_length=3,
+            learnable_kernel=False,
+            residual_dim=1,
+            distribution_scale_floor=0.05,
+            **{**TARGET_SETTINGS[target], **kwargs},
+        )
+
+    def test_model_gives_each_target_its_settings(self, target):
+        head = getattr(_wired_model(), f"{target}_head")
+        settings = TARGET_SETTINGS[target]
+
+        assert isinstance(head.kernel, ObservationKernel)
+        assert head.kernel.family is TARGET_FAMILIES[target]
+        assert head.delta_forecasting is settings["delta_forecasting"]
+        assert head.aggregation_window == settings["aggregation_window"]
+        assert head.count_step_scale_floor == settings.get(
+            "count_step_scale_floor", 0.0
+        )
+
+    def test_anchor_follows_the_target(self, target):
+        head = self._target_head(target)
+        window = head.aggregation_window
+        source = _ones_tensor(1, 6 + window - 1) * 0.001
+
+        output = head(
+            source,
+            last_observed=torch.tensor([2.0]),
+            last_observed_mask=torch.tensor([1.0]),
+        )
+
+        assert output.shape == (1, 6)
+        if TARGET_SETTINGS[target]["delta_forecasting"]:
+            assert output[0, 0].item() == pytest.approx(2.0, abs=1e-6)
+        else:
+            assert torch.equal(output, head(source))
+
+    def test_aggregation_window_sums_the_scaled_source(self, target):
+        head = self._target_head(target, learnable_scale=False)
+        daily = self._target_head(target, learnable_scale=False, aggregation_window=1)
+        daily.load_state_dict(head.state_dict())
+        window = head.aggregation_window
+        source = _rand_tensor(2, 10 + window - 1) * 1e-4
+
+        aggregated = torch.expm1(head.forward_components(source)["mechanistic_loc"])
+        per_step = torch.expm1(daily.forward_components(source)["mechanistic_loc"])
+
+        assert aggregated.shape == (2, 10)
+        assert torch.allclose(
+            aggregated, per_step.unfold(1, window, 1).sum(dim=-1), rtol=1e-4
+        )
+
+    def test_count_step_floor_follows_the_target(self, target):
+        head = self._target_head(target)
+        assert head.distribution_scale_proj is not None
+        with torch.no_grad():
+            head.distribution_scale_proj.weight.zero_()
+            head.distribution_scale_proj.bias.fill_(-40.0)
+        window = head.aggregation_window
+        population = torch.tensor([3_000.0])
+
+        scale = head.forward_distribution(
+            _ones_tensor(1, 4 + window - 1) * 0.001,
+            obs_context=torch.zeros(1, 4, 1),
+            population=population,
+        )["scale"]
+
+        fraction = float(TARGET_SETTINGS[target].get("count_step_scale_floor", 0.0))
+        expected = max(0.05, fraction * math.log1p(100_000 / 3_000))
+        assert torch.allclose(scale, torch.full_like(scale, expected))
+
+
 class TestIntegration:
     """Integration tests with realistic scenarios."""
 
@@ -704,7 +828,7 @@ class TestIntegration:
         """Test observing a full epidemic wave."""
         # Simulate SIR-like epidemic wave (fractions, not counts)
         t = torch.arange(60, dtype=torch.float32)
-        I_trajectory = (0.01 * torch.exp(-((t - 30) ** 2) / 200)).unsqueeze(0)
+        source = (0.01 * torch.exp(-((t - 30) ** 2) / 200)).unsqueeze(0)
 
         settings = {
             "kernel_length": 14,
@@ -712,12 +836,12 @@ class TestIntegration:
             "learnable_kernel": False,
             "learnable_scale": False,
         }
-        hosp_obs = _head("hosp", **settings)(I_trajectory)
-        ww_obs = _head("ww", **settings)(I_trajectory)
+        hosp_obs = _head("hosp", **settings)(source)
+        ww_obs = _head("ww", **settings)(source)
 
         hosp_peak = torch.argmax(hosp_obs[0])
         ww_peak = torch.argmax(ww_obs[0])
-        infection_peak = torch.argmax(I_trajectory[0])
+        infection_peak = torch.argmax(source[0])
 
         # Hospitalizations should peak later than infections (delay)
         assert hosp_peak > infection_peak

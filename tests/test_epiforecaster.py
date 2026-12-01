@@ -169,7 +169,7 @@ class TestEpiForecaster:
         expected = torch.cat([flow[:, :1], flow], dim=1)
         assert torch.equal(out["observation_source_ww"], expected)
         reference = model.ww_head.forward_distribution(
-            I_trajectory=expected,
+            source=expected,
             population=torch.ones(flow.shape[0]),
             obs_context=torch.cat(
                 [out["obs_context"][:, :1], out["obs_context"]], dim=1

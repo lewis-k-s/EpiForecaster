@@ -14,12 +14,12 @@ kernels are normalized to sum to 1 for probabilistic interpretation.
 import logging
 import math
 from contextlib import nullcontext
-from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from models.kernel_families import KernelFamily
 from utils.precision_policy import MODEL_PARAM_DTYPE, model_scalar
 
 logger = logging.getLogger(__name__)
@@ -339,58 +339,6 @@ def _split_distribution_location(
         components["residual_loc"] = components["loc"] - components["mechanistic_loc"]
 
 
-@dataclass(frozen=True)
-class KernelFamily:
-    """The facts that make an observation kernel a delay or a shedding kernel.
-
-    Attributes:
-        module_name: Name of the kernel in its observation head. It is part of
-            the checkpoint keys.
-        gamma_shape_bounds: Open interval of the Gamma shape.
-        gamma_scale_bounds: Open interval of the Gamma scale in days.
-        shedding_profile: When true, a "simplex" or "free" kernel starts from
-            the fixed Gamma(3, 2) shedding profile, not from the Gamma prior.
-        mlp_constant_input: When true, an MLP kernel reads one more input that
-            is always one. It keeps the checkpoint shape of the former
-            population input.
-        sensitivity_buffer: When true, the kernel keeps an unused constant
-            ``sensitivity_scale`` buffer of one. It keeps the checkpoint keys
-            of the former dilution path.
-    """
-
-    module_name: str
-    gamma_shape_bounds: tuple[float, float]
-    gamma_scale_bounds: tuple[float, float]
-    shedding_profile: bool
-    mlp_constant_input: bool
-    sensitivity_buffer: bool
-
-
-# Conservative bounds for the two-parameter Gamma delay kernel. They keep the
-# reported-delay family epidemiologically plausible (mean 3-150 days at these
-# extremes) while preventing runaway shapes.
-DELAY_KERNEL = KernelFamily(
-    module_name="delay_kernel",
-    gamma_shape_bounds=(1.0, 30.0),
-    gamma_scale_bounds=(0.1, 5.0),
-    shedding_profile=False,
-    mlp_constant_input=False,
-    sensitivity_buffer=False,
-)
-# Wastewater shedding priors need a longer scale box than clinical reporting
-# delays: the SARS-CoV-2 shedding literature anchors near a mean of 12 days
-# with CV ~0.7 (shape ~2, scale ~6). Shape shares the clinical [1, 30] box so
-# the shedding density stays zero at the moment of infection.
-SHEDDING_KERNEL = KernelFamily(
-    module_name="shedding_conv",
-    gamma_shape_bounds=(1.0, 30.0),
-    gamma_scale_bounds=(0.2, 15.0),
-    shedding_profile=True,
-    mlp_constant_input=True,
-    sensitivity_buffer=True,
-)
-
-
 def _shedding_profile(length: int) -> torch.Tensor:
     """Return the normalized Gamma(3, 2) viral shedding profile.
 
@@ -434,7 +382,7 @@ class ObservationKernel(nn.Module):
 
     def __init__(
         self,
-        family: KernelFamily = DELAY_KERNEL,
+        family: KernelFamily,
         kernel_length: int = 21,
         gamma_shape: float = 5.0,
         gamma_scale: float = 2.0,
@@ -646,9 +594,10 @@ class MLPKernel(nn.Module):
 class ObservationHead(nn.Module):
     """Observation head of one target, in log1p(per-100k) target space.
 
-    The head reads a latent source as population fractions (N = 1) through
-    its kernel, a learnable positive scale and log1p. That is the mechanistic
-    path. An optional residual from the observation context adds to it:
+    The observation head reads a latent source as population fractions
+    (N = 1) through its kernel, a learnable positive scale and log1p. That is
+    the mechanistic path. An optional residual from the observation context
+    adds to it:
 
         pred = log1p(sum_window(kernel(source) × 100,000 × scale))
                + alpha × residual(obs_context)
@@ -690,7 +639,7 @@ class ObservationHead(nn.Module):
 
     def __init__(
         self,
-        kernel_family: KernelFamily = DELAY_KERNEL,
+        kernel_family: KernelFamily,
         kernel_length: int = 21,
         gamma_shape: float = 5.0,
         gamma_scale: float = 2.0,
@@ -819,14 +768,14 @@ class ObservationHead(nn.Module):
 
     def forward(
         self,
-        I_trajectory: torch.Tensor,
+        source: torch.Tensor,
         obs_context: torch.Tensor | None = None,
         last_observed: torch.Tensor | None = None,
         last_observed_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return the predicted log1p(per-100k) location ``[B, T]``."""
         return self.forward_components(
-            I_trajectory=I_trajectory,
+            source=source,
             obs_context=obs_context,
             last_observed=last_observed,
             last_observed_mask=last_observed_mask,
@@ -834,7 +783,7 @@ class ObservationHead(nn.Module):
 
     def forward_components(
         self,
-        I_trajectory: torch.Tensor,
+        source: torch.Tensor,
         obs_context: torch.Tensor | None = None,
         last_observed: torch.Tensor | None = None,
         last_observed_mask: torch.Tensor | None = None,
@@ -842,14 +791,14 @@ class ObservationHead(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Return the full, mechanistic-only, and residual prediction components.
 
-        ``I_trajectory`` is the latent source. It may start ``origin_index``
+        ``source`` is the latent source. It may start ``origin_index``
         steps before the forecast origin. The prediction covers the steps from
         the origin on; ``mechanistic_rollforward`` is the unanchored mechanistic
         log location of every step.
         """
-        out_dtype = I_trajectory.dtype
-        with _autocast_disabled_for(I_trajectory):
-            convolved = self.kernel(I_trajectory.to(torch.float32))
+        out_dtype = source.dtype
+        with _autocast_disabled_for(source):
+            convolved = self.kernel(source.to(torch.float32))
             per_100k = convolved * 100_000.0
             scale = self.get_scale()
             if scale.dtype != per_100k.dtype:
@@ -911,7 +860,7 @@ class ObservationHead(nn.Module):
 
     def forward_distribution(
         self,
-        I_trajectory: torch.Tensor,
+        source: torch.Tensor,
         obs_context: torch.Tensor | None = None,
         last_observed: torch.Tensor | None = None,
         last_observed_mask: torch.Tensor | None = None,
@@ -920,7 +869,7 @@ class ObservationHead(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Return predictive distribution parameters in log1p(per-100k) space."""
         components = self.forward_components(
-            I_trajectory=I_trajectory,
+            source=source,
             obs_context=obs_context,
             last_observed=last_observed,
             last_observed_mask=last_observed_mask,
@@ -962,8 +911,8 @@ class ObservationHead(nn.Module):
         head keeps its exact zero contribution even though its projection
         module remains present for structural compatibility.
 
-        The budget is relative to the mechanistic log location, so a head
-        without the mechanistic path rejects a budget: any finite budget would
+        The budget is relative to the mechanistic log location, so an
+        observation head without the mechanistic path rejects a budget: any finite budget would
         silence its prediction.
         """
         if max_log_location_fraction is None:
