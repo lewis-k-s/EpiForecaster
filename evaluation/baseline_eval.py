@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,11 +32,13 @@ from evaluation.granular_export import (
     GRANULAR_FIELDNAMES,
     _format_temporal_coord,
     _granular_columns_from_batch,
+    _granular_kept_cells,
     write_granular_metadata_sidecar,
 )
 from evaluation.metrics import interval_level_name
 from evaluation.target_scoring import TargetForecast, TargetScorer, region_set_members
 from models.configs import EpiForecasterConfig
+from models.observation_heads import point_prediction
 
 logger = logging.getLogger(__name__)
 
@@ -630,13 +633,57 @@ class _BaselineGranularRows:
         }
         self.identity: dict[str, list[str]] = {}
 
-    def write_rows(self, **kwargs: Any) -> None:
+    def write_rows(
+        self,
+        *,
+        batch_data: Any,
+        target_name: str,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+        weights: torch.Tensor,
+        temporal_coords: Sequence[Any] | None,
+        region_ids: Sequence[str] | None,
+        region_labels: Sequence[str] | None,
+        nll: torch.Tensor | None = None,
+        crps: torch.Tensor | None = None,
+        wis: torch.Tensor | None = None,
+        distribution_loc: torch.Tensor | None = None,
+        distribution_scale: torch.Tensor | None = None,
+        distribution_family: str | None = None,
+        distribution_df: float | None = None,
+        intervals: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+        mechanistic_predictions: torch.Tensor | None = None,
+        residual_contributions: torch.Tensor | None = None,
+        relevant_latent_name: str | None = None,
+        relevant_latent_values: torch.Tensor | None = None,
+    ) -> None:
         columns = _granular_columns_from_batch(
-            split_name=self._split, observed_only=True, **kwargs
+            split_name=self._split,
+            observed_only=True,
+            batch_data=batch_data,
+            target_name=target_name,
+            predictions=predictions,
+            targets=targets,
+            weights=weights,
+            temporal_coords=temporal_coords,
+            region_ids=region_ids,
+            region_labels=region_labels,
+            nll=nll,
+            crps=crps,
+            wis=wis,
+            distribution_loc=distribution_loc,
+            distribution_scale=distribution_scale,
+            distribution_family=distribution_family,
+            distribution_df=distribution_df,
+            intervals=intervals,
+            mechanistic_predictions=mechanistic_predictions,
+            residual_contributions=residual_contributions,
+            relevant_latent_name=relevant_latent_name,
+            relevant_latent_values=relevant_latent_values,
         )
-        weights = torch.nan_to_num(kwargs["weights"].detach().float(), nan=0.0)
+        # The identity columns use the row filter of the granular columns.
+        _, kept_cells = _granular_kept_cells(weights, observed_only=True)
         batch_size, horizon = weights.shape
-        kept_cells = (weights > 0).cpu().numpy().reshape(-1)
         sample_index = np.repeat(np.arange(batch_size), horizon)[kept_cells]
         for name, values in self.identity.items():
             self._columns[name].append(np.asarray(values, dtype=object)[sample_index])
@@ -658,11 +705,14 @@ def _baseline_target_forecast(
     observed: torch.Tensor,
     observed_mask: torch.Tensor | None,
     weights: torch.Tensor,
+    censored: bool,
 ) -> TargetForecast:
     """Adapt one target's baseline forecasts of a batch to a ``TargetForecast``.
 
     Point baselines have no scale. A window gets a scale only when every window
-    of the batch has one. Cells with a non-finite or unsafe forecast get zero
+    of the batch has one. The point prediction follows the rule of the model's
+    observation heads: when ``censored``, it is the censored median
+    ``max(location, 0)``. Cells with a non-finite or unsafe forecast get zero
     weight, so they are not scored.
     """
     loc = torch.as_tensor(
@@ -680,7 +730,7 @@ def _baseline_target_forecast(
     stable &= error <= _MAX_SAFE_ABS_ERROR
     return TargetForecast(
         head=head,
-        prediction=loc,
+        prediction=point_prediction(loc, censored),
         loc=loc,
         scale=scale,
         observed=observed,
@@ -766,6 +816,7 @@ class _BaselineScoring:
             observed=observed,
             observed_mask=observed_mask,
             weights=weights,
+            censored=self._criterion.censored,
         )
         key = (model_name, target_name)
         if key not in self._scorers:

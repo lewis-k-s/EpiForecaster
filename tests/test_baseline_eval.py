@@ -1334,15 +1334,17 @@ def _run_fixed_normal_baseline(
     return artifacts, batch, config
 
 
+@pytest.mark.parametrize("censored", [True, False])
 def test_baseline_and_model_rows_get_identical_scores(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, censored: bool
 ) -> None:
     from evaluation.granular_export import GranularEvalWriter
     from evaluation.losses import get_loss_from_config
     from evaluation.target_scoring import TargetForecast, TargetScorer
+    from models.observation_heads import _split_distribution_location
 
     artifacts, batch, config = _run_fixed_normal_baseline(
-        tmp_path / "baseline", monkeypatch, censored=True
+        tmp_path / "baseline", monkeypatch, censored=censored
     )
     criterion = get_loss_from_config(
         config.training.loss,
@@ -1358,7 +1360,13 @@ def test_baseline_and_model_rows_get_identical_scores(
     supervision = criterion.compute_observation_supervision(
         targets, device=torch.device("cpu"), batch_data=batch
     )["cases"]
-    loc = torch.tensor([[-0.2, 2.5], [-0.2, 2.5]], dtype=torch.float64)
+    # The observation head of the model gives the point prediction and the
+    # location of its predictive distribution.
+    location = torch.tensor([[-0.2, 2.5], [-0.2, 2.5]], dtype=torch.float64)
+    components = {"loc": location, "mechanistic_loc": location}
+    _split_distribution_location(components, censored)
+    prediction = components["loc"]
+    loc = components["distribution_loc"]
     granular_path = tmp_path / "model_granular.csv"
     writer = GranularEvalWriter(path=granular_path, split_name="test")
     scorer = TargetScorer(
@@ -1372,7 +1380,7 @@ def test_baseline_and_model_rows_get_identical_scores(
     scorer.update(
         TargetForecast(
             head="cases",
-            prediction=loc,
+            prediction=prediction,
             loc=loc,
             scale=torch.tensor([[0.4, 0.7], [0.4, 0.7]], dtype=torch.float64),
             observed=supervision["target"],
@@ -1397,6 +1405,8 @@ def test_baseline_and_model_rows_get_identical_scores(
     ].iloc[0]
     for column, key in {
         "mae_mean": "mae_cases_log1p_per_100k",
+        "rmse_mean": "rmse_cases_log1p_per_100k",
+        "r2_mean": "r2_cases_log1p_per_100k",
         "nll_mean": "nll_cases_log1p_per_100k",
         "crps_mean": "crps_cases_log1p_per_100k",
         "wis_mean": "wis_cases_log1p_per_100k",
@@ -1409,7 +1419,16 @@ def test_baseline_and_model_rows_get_identical_scores(
     baseline_rows = granular_df[
         (granular_df["model"] == "sarimax_normal") & (granular_df["target"] == "cases")
     ]
-    columns = ["nll", "crps", "wis", "interval_low_80", "interval_high_80"]
+    columns = [
+        "prediction",
+        "abs_error",
+        "distribution_loc",
+        "nll",
+        "crps",
+        "wis",
+        "interval_low_80",
+        "interval_high_80",
+    ]
     np.testing.assert_allclose(
         baseline_rows[columns].to_numpy(dtype=np.float64),
         model_rows[columns].to_numpy(dtype=np.float64),
@@ -1443,6 +1462,31 @@ def test_baseline_scores_follow_censoring(tmp_path: Path, monkeypatch) -> None:
     assert float(censored_normal_crps(loc, scale, zero)) != pytest.approx(
         float(normal_crps(loc, scale, zero)), abs=1e-3
     )
+
+
+def test_baseline_scoring_rejects_a_non_normal_family(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import evaluation.baseline_eval as baseline_eval
+    from models.configs import JointLossConfig, LossConfig
+
+    loader = _SameSliceLoader([_make_same_slice_batch()])
+    config = _DummyConfig(input_window_length=3, forecast_horizon=2)
+    config.training.loss = LossConfig(
+        joint=JointLossConfig(distribution_family="student_t")
+    )
+    monkeypatch.setattr(
+        baseline_eval, "build_loader_from_config", lambda **kwargs: (loader, None)
+    )
+    with pytest.raises(
+        ValueError, match="Baseline predictive distributions are Normal"
+    ):
+        run_same_slice_baseline_evaluation(
+            config=config,
+            output_dir=tmp_path,
+            models=["sarimax_normal"],
+            split="test",
+        )
 
 
 def test_baseline_region_set_scores(tmp_path: Path, monkeypatch) -> None:

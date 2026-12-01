@@ -65,7 +65,30 @@ NodeStats = dict[int, dict[str, float]]
 class GranularRowWriter(Protocol):
     """Receives the granular rows of one target and batch."""
 
-    def write_rows(self, **kwargs: Any) -> None: ...
+    def write_rows(
+        self,
+        *,
+        batch_data: Any,
+        target_name: str,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+        weights: torch.Tensor,
+        temporal_coords: Sequence[Any] | None,
+        region_ids: Sequence[str] | None,
+        region_labels: Sequence[str] | None,
+        nll: torch.Tensor | None = None,
+        crps: torch.Tensor | None = None,
+        wis: torch.Tensor | None = None,
+        distribution_loc: torch.Tensor | None = None,
+        distribution_scale: torch.Tensor | None = None,
+        distribution_family: str | None = None,
+        distribution_df: float | None = None,
+        intervals: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+        mechanistic_predictions: torch.Tensor | None = None,
+        residual_contributions: torch.Tensor | None = None,
+        relevant_latent_name: str | None = None,
+        relevant_latent_values: torch.Tensor | None = None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True)

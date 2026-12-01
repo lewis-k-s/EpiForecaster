@@ -160,6 +160,20 @@ def _flat_cpu(tensor: torch.Tensor, keep: np.ndarray) -> np.ndarray:
     return tensor.detach().float().cpu().numpy().reshape(-1)[keep].astype(np.float64)
 
 
+def _granular_kept_cells(
+    weights: torch.Tensor, *, observed_only: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the observed-cell mask and the kept-cell mask of one batch.
+
+    Both masks are flat, sample-major then horizon. A cell is observed when its
+    weight is positive. Each kept cell gets one granular row.
+    """
+    observed_weights = torch.nan_to_num(weights.detach().float(), nan=0.0).cpu()
+    observed_cells = (observed_weights > 0).numpy().reshape(-1)
+    keep = observed_cells if observed_only else np.ones_like(observed_cells)
+    return observed_cells, keep
+
+
 def _granular_columns_from_batch(
     *,
     split_name: str,
@@ -202,8 +216,7 @@ def _granular_columns_from_batch(
     sq_error = (pred - target) ** 2
 
     batch_size, horizon_size = target.shape
-    observed_cells = (observed_weights > 0).numpy().reshape(-1)
-    keep = observed_cells if observed_only else np.ones_like(observed_cells)
+    observed_cells, keep = _granular_kept_cells(weights, observed_only=observed_only)
     row_count = int(keep.sum())
     nan_column = np.full(row_count, np.nan)
 
