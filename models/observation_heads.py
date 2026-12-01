@@ -400,6 +400,20 @@ def _compose_observation_prediction(
     }
 
 
+def point_prediction(
+    distribution_loc: torch.Tensor, censored_location: bool
+) -> torch.Tensor:
+    """Point prediction of an observation head from its distribution location.
+
+    A head censored at zero predicts the censored median ``max(location, 0)``.
+    An uncensored head predicts the location. The baseline models use the same
+    rule, so the model and the baselines get the same point scores.
+    """
+    if censored_location:
+        return distribution_loc.clamp_min(0.0)
+    return distribution_loc
+
+
 def _split_distribution_location(
     components: dict[str, torch.Tensor], censored_location: bool
 ) -> None:
@@ -413,8 +427,10 @@ def _split_distribution_location(
     """
     components["distribution_loc"] = components["loc"]
     if censored_location:
-        components["loc"] = components["loc"].clamp_min(0.0)
-        components["mechanistic_loc"] = components["mechanistic_loc"].clamp_min(0.0)
+        components["loc"] = point_prediction(components["loc"], True)
+        components["mechanistic_loc"] = point_prediction(
+            components["mechanistic_loc"], True
+        )
         components["residual_loc"] = components["loc"] - components["mechanistic_loc"]
 
 
