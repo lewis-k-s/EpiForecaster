@@ -88,7 +88,7 @@ its files were then removed; check out `1a4c94c` to run it again.
 | 5 | `scripts/hpo/ablation_worker.py`: one `trial_config(campaign, cell, ...)`; today the identity hash and the trained config are built in two ways. `_deep_merge` is defined twice, and the second definition shadows the first | Strong (correctness) | −60 | medium (reuse receipts) |
 | 6 | ~~Baseline scorer~~: done. The dead helpers and the pass-through are deleted. Baseline models are a second adapter at the `TargetScorer` seam, so they get the model's censoring, WIS, intervals, region-set metrics and granular columns. Duplicated history extraction remains | Done | −293 | low (baseline output schema 3) |
 | 7 | `ablation_worker.py`: a campaign module (`load_campaign` and the trial queue); removes the import of the trainer and optuna into `evaluation/ablation_probabilistic_analysis.py` | Worth exploring | ~0 | low |
-| 8 | `models/configs.py`: one config codec (`load`, `apply_overrides`, `from_dict`); `apply_overrides` drops `env` | Worth exploring | −100 | medium |
+| 8 | ~~One config codec~~: done, `EpiForecasterConfig.from_dict` is the one decoder (promote `model.params`, overrides, strict structured build); `load` reads YAML into it, `apply_overrides` is gone, and the checkpoint read drops only the declared `OBSOLETE_CHECKPOINT_CONFIG_KEYS`. Repository configs and 529 saved run configs decode identically | Done | −43 | low (stricter checkpoint read) |
 | 9 | `data/epi_dataset.py`: a run graph context with one object for the 15 attributes that readers use | Worth exploring | −80 | medium |
 
 Constants with more than one source: the Gamma bounds (`configs.py` and

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from omegaconf.errors import ConfigKeyError
 
 from models.checkpoint_restore import (
     build_model,
@@ -207,3 +208,60 @@ def test_checkpoint_without_config_is_rejected(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="missing required keys"):
         read_checkpoint(path)
+
+
+def test_checkpoint_override_with_unknown_key_fails(tmp_path) -> None:
+    config = _config()
+    path = _save(tmp_path, config, _model(config, seed=0).state_dict())
+
+    for override in ("model.typo=1", "training.lr_typo=1", "model.params.typo=1"):
+        with pytest.raises(ConfigKeyError):
+            load_model_from_checkpoint(path, device="cpu", overrides=[override])
+
+
+def test_checkpoint_override_promotes_model_params_and_keeps_env(tmp_path) -> None:
+    config = _config()
+    config.env = "mn5"
+    path = _save(tmp_path, config, _model(config, seed=0).state_dict())
+
+    _model_out, loaded_config, _payload = load_model_from_checkpoint(
+        path,
+        device="cpu",
+        overrides=["model.params.strict=false", "training.epochs=3"],
+    )
+
+    assert loaded_config.model.strict is False
+    assert loaded_config.training.epochs == 3
+    assert loaded_config.env == "mn5"
+
+
+def test_checkpoint_config_round_trips_through_to_dict(tmp_path) -> None:
+    config = _config(include_vaccination=True, include_day_of_week=True)
+    config.env = "mn5"
+    path = _save(tmp_path, config, {})
+
+    loaded = read_checkpoint(path).config()
+
+    assert loaded == config
+    assert loaded.to_dict() == config.to_dict()
+
+
+def test_checkpoint_config_drops_only_declared_obsolete_keys(tmp_path, caplog) -> None:
+    config = _config()
+    saved = config.to_dict()
+    saved["model"]["gnn_receptive_hops"] = 2
+    saved["training"]["loss"]["joint"]["w_sird_supervision"] = 0.5
+    path = tmp_path / "old.pt"
+    torch.save({"model_state_dict": {}, "config": saved}, path)
+
+    with caplog.at_level("WARNING"):
+        loaded = read_checkpoint(path).config()
+
+    assert loaded == config
+    assert "model.gnn_receptive_hops" in caplog.text
+    assert "training.loss.joint.w_sird_supervision" in caplog.text
+
+    saved["model"]["not_a_field"] = 1
+    torch.save({"model_state_dict": {}, "config": saved}, path)
+    with pytest.raises(ConfigKeyError):
+        read_checkpoint(path).config()
