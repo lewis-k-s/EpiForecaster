@@ -16,7 +16,8 @@ from dataviz.granular_comparison import compare_granular_csvs
 from evaluation.eval_loop import eval_checkpoint, evaluate_loader
 from evaluation.losses import JointInferenceLoss
 from models.configs import ObservationHeadConfig
-from models.observation_heads import ClinicalObservationHead, WastewaterObservationHead
+from models.kernel_families import DELAY_KERNEL, SHEDDING_KERNEL
+from models.observation_heads import ObservationHead
 from tests.eval_test_helpers import make_granular_row, write_granular_fixture
 
 
@@ -1078,21 +1079,24 @@ class _CompiledWrapper(torch.nn.Module):
         return self._orig_mod(**kwargs)
 
 
-def _campaign_heads() -> dict[str, ClinicalObservationHead]:
+def _campaign_heads() -> dict[str, ObservationHead]:
     return {
-        "hosp": ClinicalObservationHead(
+        "hosp": ObservationHead(
+            kernel_family=DELAY_KERNEL,
             kernel_length=21,
             gamma_shape=5.0,
             gamma_scale=2.0,
             learnable_kernel=False,
             kernel_parameterization="gamma",
         ),
-        "cases": ClinicalObservationHead(
+        "cases": ObservationHead(
+            kernel_family=DELAY_KERNEL,
             kernel_length=14,
             learnable_kernel=True,
             kernel_parameterization="simplex",
         ),
-        "deaths": ClinicalObservationHead(
+        "deaths": ObservationHead(
+            kernel_family=DELAY_KERNEL,
             kernel_length=21,
             gamma_shape=12.25,
             gamma_scale=4.0 / 7.0,
@@ -1151,7 +1155,8 @@ def test_add_delay_kernel_metrics_fixed_simplex_and_gamma() -> None:
 def test_add_delay_kernel_metrics_reports_wastewater_gamma() -> None:
     from evaluation.eval_loop import _add_delay_kernel_metrics
 
-    ww_head = WastewaterObservationHead(
+    ww_head = ObservationHead(
+        kernel_family=SHEDDING_KERNEL,
         kernel_length=35,
         learnable_kernel=True,
         kernel_parameterization="gamma",
@@ -1174,6 +1179,70 @@ def test_add_delay_kernel_metrics_reports_wastewater_gamma() -> None:
         metrics[f"kernel_ww_gamma_{bound}_bound_hit"]
         for bound in ("shape_lower", "shape_upper", "scale_lower", "scale_upper")
     )
+
+
+def test_add_delay_kernel_metrics_keys_and_values_of_a_known_kernel() -> None:
+    from evaluation.eval_loop import _add_delay_kernel_metrics
+
+    weights = torch.tensor([0.5, 0.3, 0.2])
+    hosp = ObservationHead(
+        kernel_family=DELAY_KERNEL, kernel_length=3, learnable_kernel=True
+    )
+    with torch.no_grad():
+        hosp.kernel.kernel.copy_(torch.log(torch.expm1(weights)))
+    heads = {
+        "hosp": hosp,
+        # Kernels without normalized-kernel diagnostics give no metrics.
+        "cases": ObservationHead(
+            kernel_family=DELAY_KERNEL, kernel_length=3, kernel_mlp=True
+        ),
+        "deaths": ObservationHead(
+            kernel_family=DELAY_KERNEL,
+            kernel_length=3,
+            kernel_parameterization="free",
+        ),
+        "ww": ObservationHead(
+            kernel_family=SHEDDING_KERNEL,
+            kernel_length=3,
+            learnable_kernel=False,
+            kernel_parameterization="gamma",
+            gamma_shape=2.0,
+            gamma_scale=1.0,
+        ),
+    }
+    metrics: dict[str, object] = {}
+    _add_delay_kernel_metrics(metrics=metrics, model=_KernelMetricModel(heads))
+
+    bounds = ("shape_lower", "shape_upper", "scale_lower", "scale_upper")
+    assert set(metrics) == {
+        "kernel_hosp_trainable_parameter_count",
+        "kernel_hosp_mean_delay_days",
+        "kernel_hosp_delay_std_days",
+        "kernel_ww_trainable_parameter_count",
+        "kernel_ww_mean_delay_days",
+        "kernel_ww_delay_std_days",
+        "kernel_ww_gamma_shape",
+        "kernel_ww_gamma_scale",
+        *(f"kernel_ww_gamma_{bound}_bound_hit" for bound in bounds),
+    }
+    # Weights 0.5, 0.3, 0.2 on lags 0, 1, 2: mean 0.7, variance 1.1 - 0.49.
+    assert metrics["kernel_hosp_trainable_parameter_count"] == 3
+    assert metrics["kernel_hosp_mean_delay_days"] == pytest.approx(0.7, abs=1e-6)
+    assert metrics["kernel_hosp_delay_std_days"] == pytest.approx(
+        math.sqrt(0.61), abs=1e-6
+    )
+    # Gamma(2, 1) on lags 0, 1, 2 is proportional to 0, e^-1, 2e^-2.
+    lag_weights = torch.tensor([0.0, math.exp(-1.0), 2.0 * math.exp(-2.0)])
+    lag_weights = lag_weights / lag_weights.sum()
+    lags = torch.arange(3, dtype=torch.float32)
+    mean = float((lag_weights * lags).sum())
+    std = math.sqrt(float((lag_weights * (lags - mean).square()).sum()))
+    assert metrics["kernel_ww_trainable_parameter_count"] == 0
+    assert metrics["kernel_ww_mean_delay_days"] == pytest.approx(mean, abs=1e-6)
+    assert metrics["kernel_ww_delay_std_days"] == pytest.approx(std, abs=1e-6)
+    assert metrics["kernel_ww_gamma_shape"] == pytest.approx(2.0)
+    assert metrics["kernel_ww_gamma_scale"] == pytest.approx(1.0)
+    assert all(metrics[f"kernel_ww_gamma_{bound}_bound_hit"] == 0 for bound in bounds)
 
 
 def test_add_delay_kernel_metrics_unwraps_compiled_models() -> None:

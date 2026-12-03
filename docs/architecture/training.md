@@ -83,16 +83,15 @@ its files were then removed; check out `1a4c94c` to run it again.
 |---|---|---|---|---|
 | 1 | ~~Trainer split~~: done, the trainer has 1,685 lines (was 3,489), −534 production lines, golden identical | Done | −534 | none |
 | 2 | One evaluation entry point from config: `evaluate_split(config, model, loader, *, split, checkpoint, out_dir)` and `build_criterion(config, latent_scales)`. The trainer, `eval_checkpoint`, the CLI, `epiforecaster_eval` and `baseline_eval` each build the granular metadata, the region sets and the criterion in their own code | Strong | −80 | low |
-| 3 | `models/observation_heads.py`: delete the unused loss classes (lines 1721-1996, only re-exported) | Strong | −275 | none |
-| 4 | `observation_heads.py`: one kernel module for `DelayKernel` and `SheddingConvolution`, and one shared head core for the clinical and wastewater heads | Strong | −380 | medium (checkpoint keys) |
+| 3 | ~~Unused observation loss classes~~: done, deleted with candidate 4 | Done | −290 | none |
+| 4 | ~~One observation head, one kernel~~: done, `ObservationKernel` with a `KernelFamily` value and `ObservationHead` for all four targets; the dead wastewater dilution path is removed; state_dict keys, outputs and gradients identical (golden), real checkpoints load and give identical outputs. −999 production lines with candidate 3 | Done | −709 | none |
 | 5 | `scripts/hpo/ablation_worker.py`: one `trial_config(campaign, cell, ...)`; today the identity hash and the trained config are built in two ways. `_deep_merge` is defined twice, and the second definition shadows the first | Strong (correctness) | −60 | medium (reuse receipts) |
 | 6 | ~~Baseline scorer~~: done. The dead helpers and the pass-through are deleted. Baseline models are a second adapter at the `TargetScorer` seam, so they get the model's censoring, WIS, intervals, region-set metrics and granular columns. Duplicated history extraction remains | Done | −293 | low (baseline output schema 3) |
 | 7 | `ablation_worker.py`: a campaign module (`load_campaign` and the trial queue); removes the import of the trainer and optuna into `evaluation/ablation_probabilistic_analysis.py` | Worth exploring | ~0 | low |
 | 8 | `models/configs.py`: one config codec (`load`, `apply_overrides`, `from_dict`); `apply_overrides` drops `env` | Worth exploring | −100 | medium |
 | 9 | `data/epi_dataset.py`: a run graph context with one object for the 15 attributes that readers use | Worth exploring | −80 | medium |
 
-Constants with more than one source: the Gamma bounds (`configs.py` and
-`observation_heads.py`), the relevant-source sets (`configs.py` and
+Constants with more than one source: the relevant-source sets (`configs.py` and
 `eval_loop.py`), the latent tasks, and the static adjacency sources
 (`epi_dataset.py` and `utils/training_utils.py`).
 

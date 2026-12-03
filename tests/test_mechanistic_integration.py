@@ -15,7 +15,8 @@ from models.configs import (
     SIRPhysicsConfig,
 )
 from models.epiforecaster import EpiForecaster
-from models.observation_heads import ClinicalObservationHead
+from models.kernel_families import DELAY_KERNEL
+from models.observation_heads import ObservationHead
 from models.sir_rollforward import SIRRollForward, generation_interval_weights
 
 pytestmark = pytest.mark.epiforecaster
@@ -84,7 +85,7 @@ class TestHistoryRollForward:
             assert torch.allclose(history[:, -1], out[f"mechanistic_{head}"][:, 0])
         # Deaths have no nowcast: history and forecast tile the roll-forward.
         deaths_rollforward = model.deaths_head.forward_components(
-            I_trajectory=out["observation_source_deaths"]
+            source=out["observation_source_deaths"]
         )["mechanistic_rollforward"]
         assert torch.allclose(
             torch.cat(
@@ -246,9 +247,9 @@ class TestRenewalForceOfInfection:
 class TestHospitalizationWeekTotal:
     def test_week_total_sums_seven_days_of_the_daily_head(self):
         torch.manual_seed(3)
-        daily = ClinicalObservationHead(kernel_length=5, learnable_kernel=False)
-        weekly = ClinicalObservationHead(
-            kernel_length=5, learnable_kernel=False, aggregation_window=7
+        daily = ObservationHead(DELAY_KERNEL, kernel_length=5, learnable_kernel=False)
+        weekly = ObservationHead(
+            DELAY_KERNEL, kernel_length=5, learnable_kernel=False, aggregation_window=7
         )
         weekly.load_state_dict(daily.state_dict())
         source = torch.rand(2, 20) * 1e-4

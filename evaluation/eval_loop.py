@@ -47,7 +47,7 @@ from evaluation.selection_scores import compute_validation_selection_score
 from models.checkpoint_restore import load_model_from_checkpoint
 from models.configs import EpiForecasterConfig
 from models.epiforecaster import EpiForecaster
-from models.observation_heads import DelayKernel, SheddingConvolution
+from models.observation_heads import ObservationHead, ObservationKernel
 from utils.device import (
     iter_device_ready_batches,
     prefetch_enabled,
@@ -267,21 +267,17 @@ def _add_delay_kernel_metrics(
     """Add final kernel-state diagnostics for the observation heads.
 
     Run-level model-state metrics for ``test_summary.json``; the granular row
-    schema is unaffected. Clinical heads route through ``DelayKernel`` and the
-    wastewater head through ``SheddingConvolution``; both expose the same
-    normalized-kernel and Gamma diagnostics.
+    schema is unaffected. The delay and shedding kernels expose the same
+    normalized-kernel and Gamma diagnostics; MLP kernels have none.
     """
     model = getattr(model, "_orig_mod", model)
-    kernels: dict[str, DelayKernel | SheddingConvolution] = {}
-    for head_name in ("hosp", "cases", "deaths"):
-        kernel = getattr(
-            getattr(model, f"{head_name}_head", None), "delay_kernel", None
-        )
-        if isinstance(kernel, DelayKernel):
-            kernels[head_name] = kernel
-    ww_kernel = getattr(getattr(model, "ww_head", None), "shedding_conv", None)
-    if isinstance(ww_kernel, SheddingConvolution):
-        kernels["ww"] = ww_kernel
+    kernels: dict[str, ObservationKernel] = {}
+    for head_name in ("hosp", "cases", "deaths", "ww"):
+        head = getattr(model, f"{head_name}_head", None)
+        if isinstance(head, ObservationHead) and isinstance(
+            head.kernel, ObservationKernel
+        ):
+            kernels[head_name] = head.kernel
     for head_name, kernel in kernels.items():
         if kernel.parameterization not in {"simplex", "gamma"}:
             continue

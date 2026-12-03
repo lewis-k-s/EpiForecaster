@@ -4,10 +4,6 @@ from typing import NamedTuple
 
 import torch
 
-from models.observation_heads import (
-    ClinicalObservationHead,
-    WastewaterObservationHead,
-)
 from models.sir_rollforward import SIRRollForward
 
 
@@ -57,12 +53,3 @@ def run_standard_sir_scenario(
         I0,
         R0,
     )
-
-
-def make_observation_heads(
-    *, frozen: bool = False, **kwargs: object
-) -> tuple[ClinicalObservationHead, WastewaterObservationHead]:
-    """Create matching clinical and wastewater heads."""
-    if frozen:
-        kwargs = {"learnable_kernel": False, "learnable_scale": False, **kwargs}
-    return ClinicalObservationHead(**kwargs), WastewaterObservationHead(**kwargs)

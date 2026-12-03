@@ -1,5 +1,5 @@
 import logging
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from einops import rearrange
@@ -19,12 +19,35 @@ from .configs import (
     SIRPhysicsConfig,
 )
 from .anchor_utils import resolve_last_valid_anchor
+from .kernel_families import DELAY_KERNEL, SHEDDING_KERNEL
 from .mobility_gnn import MobilityDenseEncoder
-from .observation_heads import ClinicalObservationHead, WastewaterObservationHead
+from .observation_heads import ObservationHead
 from .sir_rollforward import SIRRollForward, generation_interval_weights
 from .transformer_backbone import TransformerBackbone
 
 logger = logging.getLogger(__name__)
+
+# Output keys of each observation head, with the component of the observation
+# head that they hold.
+_HEAD_OUTPUT_KEYS = (
+    ("dist_{}_loc", "distribution_loc"),
+    ("dist_{}_scale", "scale"),
+    ("mechanistic_{}", "mechanistic_loc"),
+    ("residual_{}", "residual_loc"),
+    ("residual_input_{}", "residual_input"),
+)
+
+
+class _HeadInput(NamedTuple):
+    """What the forward pass gives one observation head."""
+
+    head: ObservationHead
+    source: torch.Tensor  # latent source over the whole roll-forward
+    context: torch.Tensor  # observation context aligned with the output
+    last: torch.Tensor | None  # anchor: last observed value
+    last_mask: torch.Tensor | None
+    history_end: int  # end of the mechanistic history window
+
 
 _RATE_KEYS = (
     "beta_t",
@@ -189,99 +212,84 @@ class EpiForecaster(nn.Module):
         self.history_steps = sir_physics.rollforward_history_steps
         self.week_total_extension = 6 if observation_heads.hosp_week_total else 0
 
-        # Stage 3: Observation Heads
-        # Wastewater head
-        self.ww_head = WastewaterObservationHead(
-            kernel_length=observation_heads.kernel_length_ww,
-            scale_init=1.0,  # Will be learned if learnable_scale_ww=True
-            learnable_scale=observation_heads.learnable_scale_ww,
-            learnable_kernel=observation_heads.learnable_kernel_ww,
-            kernel_parameterization=observation_heads.kernel_parameterization_ww,
-            gamma_shape=observation_heads.kernel_gamma_shape_ww,
-            gamma_scale=observation_heads.kernel_gamma_scale_ww,
-            residual_dim=observation_heads.obs_context_dim,
-            alpha_init=observation_heads.residual_scale,
-            residual_enabled="ww" not in observation_heads.residual_disabled_heads,
-            mechanistic_enabled="ww"
-            not in observation_heads.mechanistic_disabled_heads,
-            strict=self.strict,
-            delta_forecasting=observation_heads.delta_forecasting,
-            anchor_mode=observation_heads.anchor_mode,
-            kernel_mlp=observation_heads.kernel_mlp_ww,
-            distribution_scale_init=observation_heads.distribution_scale_init,
-            distribution_scale_floor=observation_heads.distribution_scale_floor,
-            censored_location=observation_heads.censored_location,
-        )
+        # Stage 3: Observation Heads, one per target. The settings that all
+        # targets share come from `head`; each call gives the per-target ones.
+        heads = observation_heads
 
-        # Hospitalization head
-        self.hosp_head = ClinicalObservationHead(
-            kernel_length=observation_heads.kernel_length_hosp,
-            gamma_shape=observation_heads.kernel_gamma_shape_hosp,
-            gamma_scale=observation_heads.kernel_gamma_scale_hosp,
+        def head(name: str, **target_settings: Any) -> ObservationHead:
+            return ObservationHead(
+                residual_dim=heads.obs_context_dim,
+                alpha_init=heads.residual_scale,
+                residual_enabled=name not in heads.residual_disabled_heads,
+                mechanistic_enabled=name not in heads.mechanistic_disabled_heads,
+                distribution_scale_init=heads.distribution_scale_init,
+                distribution_scale_floor=heads.distribution_scale_floor,
+                censored_location=heads.censored_location,
+                **target_settings,
+            )
+
+        anchoring = {
+            "delta_forecasting": heads.delta_forecasting,
+            "anchor_mode": heads.anchor_mode,
+        }
+        self.ww_head = head(
+            "ww",
+            kernel_family=SHEDDING_KERNEL,
+            kernel_length=heads.kernel_length_ww,
+            gamma_shape=heads.kernel_gamma_shape_ww,
+            gamma_scale=heads.kernel_gamma_scale_ww,
+            learnable_kernel=heads.learnable_kernel_ww,
+            kernel_parameterization=heads.kernel_parameterization_ww,
+            kernel_mlp=heads.kernel_mlp_ww,
+            scale_init=1.0,
+            learnable_scale=heads.learnable_scale_ww,
+            **anchoring,
+        )
+        self.hosp_head = head(
+            "hosp",
+            kernel_family=DELAY_KERNEL,
+            kernel_length=heads.kernel_length_hosp,
+            gamma_shape=heads.kernel_gamma_shape_hosp,
+            gamma_scale=heads.kernel_gamma_scale_hosp,
+            learnable_kernel=heads.learnable_kernel_hosp,
+            kernel_parameterization=heads.kernel_parameterization_hosp,
+            kernel_mlp=heads.kernel_mlp_hosp,
             scale_init=0.05,  # ~5% hospitalization rate
-            learnable_scale=observation_heads.learnable_scale_hosp,
-            learnable_kernel=observation_heads.learnable_kernel_hosp,
-            kernel_parameterization=observation_heads.kernel_parameterization_hosp,
-            residual_dim=observation_heads.obs_context_dim,
-            alpha_init=observation_heads.residual_scale,
-            residual_enabled="hosp" not in observation_heads.residual_disabled_heads,
-            mechanistic_enabled="hosp"
-            not in observation_heads.mechanistic_disabled_heads,
-            delta_forecasting=observation_heads.delta_forecasting,
-            anchor_mode=observation_heads.anchor_mode,
-            kernel_mlp=observation_heads.kernel_mlp_hosp,
-            distribution_scale_init=observation_heads.distribution_scale_init,
-            distribution_scale_floor=observation_heads.distribution_scale_floor,
-            count_step_scale_floor=observation_heads.count_step_scale_floor_hosp,
-            censored_location=observation_heads.censored_location,
-            aggregation_window=7 if observation_heads.hosp_week_total else 1,
+            learnable_scale=heads.learnable_scale_hosp,
+            count_step_scale_floor=heads.count_step_scale_floor_hosp,
+            aggregation_window=7 if heads.hosp_week_total else 1,
+            **anchoring,
         )
-
-        # Cases head (reported cases observation)
-        self.cases_head = ClinicalObservationHead(
-            kernel_length=observation_heads.kernel_length_cases,
-            gamma_shape=observation_heads.kernel_gamma_shape_cases,
-            gamma_scale=observation_heads.kernel_gamma_scale_cases,
+        self.cases_head = head(
+            "cases",
+            kernel_family=DELAY_KERNEL,
+            kernel_length=heads.kernel_length_cases,
+            gamma_shape=heads.kernel_gamma_shape_cases,
+            gamma_scale=heads.kernel_gamma_scale_cases,
+            learnable_kernel=heads.learnable_kernel_cases,
+            kernel_parameterization=heads.kernel_parameterization_cases,
+            kernel_mlp=heads.kernel_mlp_cases,
             scale_init=0.3,  # ~30% ascertainment/reporting rate
-            learnable_scale=observation_heads.learnable_scale_cases,
-            learnable_kernel=observation_heads.learnable_kernel_cases,
-            kernel_parameterization=observation_heads.kernel_parameterization_cases,
-            residual_dim=observation_heads.obs_context_dim,
-            alpha_init=observation_heads.residual_scale,
-            residual_enabled="cases" not in observation_heads.residual_disabled_heads,
-            mechanistic_enabled="cases"
-            not in observation_heads.mechanistic_disabled_heads,
-            delta_forecasting=observation_heads.delta_forecasting,
-            anchor_mode=observation_heads.anchor_mode,
-            kernel_mlp=observation_heads.kernel_mlp_cases,
-            distribution_scale_init=observation_heads.distribution_scale_init,
-            distribution_scale_floor=observation_heads.distribution_scale_floor,
-            count_step_scale_floor=observation_heads.count_step_scale_floor_cases,
-            censored_location=observation_heads.censored_location,
+            learnable_scale=heads.learnable_scale_cases,
+            count_step_scale_floor=heads.count_step_scale_floor_cases,
+            **anchoring,
         )
-
-        # Deaths head (mortality observation)
-        # Input is death_flow (fraction dying), so scale is reporting rate (start at 0.5)
-        self.deaths_head = ClinicalObservationHead(
-            kernel_length=observation_heads.kernel_length_deaths,
-            gamma_shape=observation_heads.kernel_gamma_shape_deaths,
-            gamma_scale=observation_heads.kernel_gamma_scale_deaths,
+        # Deaths read death_flow, so the scale is a reporting rate. Deaths are
+        # not anchored: death_flow has no t=0 nowcast.
+        self.deaths_head = head(
+            "deaths",
+            kernel_family=DELAY_KERNEL,
+            kernel_length=heads.kernel_length_deaths,
+            gamma_shape=heads.kernel_gamma_shape_deaths,
+            gamma_scale=heads.kernel_gamma_scale_deaths,
+            learnable_kernel=heads.learnable_kernel_deaths,
+            kernel_parameterization=heads.kernel_parameterization_deaths,
+            kernel_mlp=heads.kernel_mlp_deaths,
             scale_init=0.5,
-            learnable_scale=observation_heads.learnable_scale_deaths,
-            learnable_kernel=observation_heads.learnable_kernel_deaths,
-            kernel_parameterization=observation_heads.kernel_parameterization_deaths,
-            residual_dim=observation_heads.obs_context_dim,
-            alpha_init=observation_heads.residual_scale,
-            residual_enabled="deaths" not in observation_heads.residual_disabled_heads,
-            mechanistic_enabled="deaths"
-            not in observation_heads.mechanistic_disabled_heads,
-            delta_forecasting=False,  # Do not anchor deaths since death_flow lacks t=0 nowcast
+            learnable_scale=heads.learnable_scale_deaths,
+            count_step_scale_floor=heads.count_step_scale_floor_deaths,
+            delta_forecasting=False,
             anchor_mode="disabled",
-            kernel_mlp=observation_heads.kernel_mlp_deaths,
-            distribution_scale_init=observation_heads.distribution_scale_init,
-            distribution_scale_floor=observation_heads.distribution_scale_floor,
-            count_step_scale_floor=observation_heads.count_step_scale_floor_deaths,
-            censored_location=observation_heads.censored_location,
         )
 
         # Cast all parameters to the canonical model parameter dtype.
@@ -531,28 +539,21 @@ class EpiForecaster(nn.Module):
                     )
                 ww_last, ww_last_mask = resolve_last_valid_anchor(ww_hist, ww_hist_mask)
 
-        # Wastewater prediction
-        # SIR is modeled in fraction space (S+I+R=1), so population N=1.0.
-        # With ww_source="infection_flow" the shedding kernel convolves
+        # With ww_source or cases_source "infection_flow" the kernel convolves
         # incidence; index 0 repeats the first step's flux because the
         # roll-forward has no earlier flow.
-        if self.observation_heads_config.ww_source == "infection_flow":
+        heads = self.observation_heads_config
+        if heads.ww_source == "infection_flow":
             ww_source = incidence_source
         else:
             ww_source = prevalence_source
-        dist_ww = self.ww_head.forward_distribution(
-            I_trajectory=ww_source,
-            population=torch.ones(B, device=beta_t.device, dtype=beta_t.dtype),
-            obs_context=obs_context_with_init,
-            last_observed=ww_last,
-            last_observed_mask=ww_last_mask,
-            origin_index=origin,
-        )  # [B, H+1]
-        pred_ww = dist_ww["loc"]
-
-        # Hospitalization prediction. Observed hospitalizations are modeled as
-        # reported admissions, so the clinical head consumes the I -> H flow.
-        # A week total also reads the `week_total_extension` days past the horizon.
+        if heads.cases_source == "infection_flow":
+            cases_source = incidence_source
+        else:
+            cases_source = prevalence_source
+        # Observed hospitalizations are reported admissions, so the observation
+        # head reads the I -> H flow. A week total also reads the
+        # `week_total_extension` days past the horizon.
         hospitalization_source = torch.cat(
             [
                 torch.zeros(B, 1, device=beta_t.device, dtype=beta_t.dtype),
@@ -560,61 +561,63 @@ class EpiForecaster(nn.Module):
             ],
             dim=1,
         )[:, : states_end + self.week_total_extension]
-        dist_hosp = self.hosp_head.forward_distribution(
-            I_trajectory=hospitalization_source,
-            obs_context=obs_context_with_init,
-            last_observed=hosp_last,
-            last_observed_mask=hosp_last_mask,
-            origin_index=origin,
-            population=population,
-        )  # [B, H+1]
-        pred_hosp = dist_hosp["loc"]
-
-        # Cases prediction (reported cases observation)
-        if self.observation_heads_config.cases_source == "infection_flow":
-            cases_source = incidence_source
-        else:
-            cases_source = prevalence_source
-        dist_cases = self.cases_head.forward_distribution(
-            I_trajectory=cases_source,
-            obs_context=obs_context_with_init,
-            last_observed=cases_last,
-            last_observed_mask=cases_last_mask,
-            origin_index=origin,
-            population=population,
-        )  # [B, H+1]
-        pred_cases = dist_cases["loc"]
-
-        # Deaths prediction (mortality observation)
-        # Input is death_flow (fraction dying)
-        # Note: death_flow lacks t=0 nowcast, so we don't anchor it with delta_forecasting
+        # Deaths read the death flow, which has no t=0 nowcast: they are [B, H],
+        # use the forecast context and have no anchor.
         deaths_source = sir_outputs["death_flow"][:, :flows_end]
-        dist_deaths = self.deaths_head.forward_distribution(
-            I_trajectory=deaths_source,
-            obs_context=obs_context,
-            last_observed=None,
-            origin_index=origin,
-            population=population,
-        )  # [B, H]
-        pred_deaths = dist_deaths["loc"]
 
+        head_inputs = {
+            "ww": _HeadInput(
+                head=self.ww_head,
+                source=ww_source,
+                context=obs_context_with_init,
+                last=ww_last,
+                last_mask=ww_last_mask,
+                history_end=origin + 1,
+            ),
+            "hosp": _HeadInput(
+                head=self.hosp_head,
+                source=hospitalization_source,
+                context=obs_context_with_init,
+                last=hosp_last,
+                last_mask=hosp_last_mask,
+                history_end=origin + 1,
+            ),
+            "cases": _HeadInput(
+                head=self.cases_head,
+                source=cases_source,
+                context=obs_context_with_init,
+                last=cases_last,
+                last_mask=cases_last_mask,
+                history_end=origin + 1,
+            ),
+            "deaths": _HeadInput(
+                head=self.deaths_head,
+                source=deaths_source,
+                context=obs_context,
+                last=None,
+                last_mask=None,
+                history_end=origin,
+            ),
+        }
+        distributions: dict[str, dict[str, torch.Tensor]] = {}
         # Mechanistic log locations over the rolled history, for history
         # reconstruction. Each ends on the last history day (the origin) and
         # starts where its kernel first has a full window.
         history_outputs: dict[str, torch.Tensor] = {}
-        if origin > 0:
-            heads = self.observation_heads_config
-            for head_name, distribution, kernel_length, history_end in (
-                ("ww", dist_ww, heads.kernel_length_ww, origin + 1),
-                ("hosp", dist_hosp, heads.kernel_length_hosp, origin + 1),
-                ("cases", dist_cases, heads.kernel_length_cases, origin + 1),
-                ("deaths", dist_deaths, heads.kernel_length_deaths, origin),
-            ):
-                if head_name in heads.mechanistic_disabled_heads:
-                    continue
-                history_outputs[f"mechanistic_history_{head_name}"] = distribution[
+        for name, inputs in head_inputs.items():
+            distribution = inputs.head.forward_distribution(
+                source=inputs.source,
+                obs_context=inputs.context,
+                last_observed=inputs.last,
+                last_observed_mask=inputs.last_mask,
+                origin_index=origin,
+                population=population,
+            )
+            distributions[name] = distribution
+            if origin > 0 and name not in heads.mechanistic_disabled_heads:
+                history_outputs[f"mechanistic_history_{name}"] = distribution[
                     "mechanistic_rollforward"
-                ][:, kernel_length - 1 : history_end]
+                ][:, inputs.head.kernel.kernel_length - 1 : inputs.history_end]
 
         # Note: Predictions include t=0 (nowcast) and are [B, H+1] or [B, H].
         # Trainer/eval should slice as needed.
@@ -637,36 +640,18 @@ class EpiForecaster(nn.Module):
             "infection_flow": infection_flow,
             "death_flow": death_flow,
             "physics_residual": physics_residual,
-            "pred_ww": pred_ww,
-            "pred_hosp": pred_hosp,
-            "pred_cases": pred_cases,
-            "pred_deaths": pred_deaths,
-            "dist_ww_loc": dist_ww["distribution_loc"],
-            "dist_ww_scale": dist_ww["scale"],
-            "mechanistic_ww": dist_ww["mechanistic_loc"],
-            "residual_ww": dist_ww["residual_loc"],
-            "residual_input_ww": dist_ww["residual_input"],
-            "dist_hosp_loc": dist_hosp["distribution_loc"],
-            "dist_hosp_scale": dist_hosp["scale"],
-            "mechanistic_hosp": dist_hosp["mechanistic_loc"],
-            "residual_hosp": dist_hosp["residual_loc"],
-            "residual_input_hosp": dist_hosp["residual_input"],
-            "dist_cases_loc": dist_cases["distribution_loc"],
-            "dist_cases_scale": dist_cases["scale"],
-            "mechanistic_cases": dist_cases["mechanistic_loc"],
-            "residual_cases": dist_cases["residual_loc"],
-            "residual_input_cases": dist_cases["residual_input"],
-            "dist_deaths_loc": dist_deaths["distribution_loc"],
-            "dist_deaths_scale": dist_deaths["scale"],
-            "mechanistic_deaths": dist_deaths["mechanistic_loc"],
-            "residual_deaths": dist_deaths["residual_loc"],
-            "residual_input_deaths": dist_deaths["residual_input"],
+            **{f"pred_{name}": dist["loc"] for name, dist in distributions.items()},
+            **{
+                key.format(name): dist[component]
+                for name, dist in distributions.items()
+                for key, component in _HEAD_OUTPUT_KEYS
+            },
             # The tensors the heads consumed, over the whole roll-forward:
             # pathway-gradient probes differentiate with respect to them.
-            "observation_source_ww": ww_source,
-            "observation_source_hosp": hospitalization_source,
-            "observation_source_cases": cases_source,
-            "observation_source_deaths": deaths_source,
+            **{
+                f"observation_source_{name}": inputs.source
+                for name, inputs in head_inputs.items()
+            },
             "obs_context": obs_context,
             "initial_states": initial_states,
         }
